@@ -117,6 +117,32 @@ const char compile_date[] = __DATE__ " " __TIME__;
 #  define DEFAULT_PIN_TXD GPIO_NUM_32
 #  define DEFAULT_PIN_RXD GPIO_NUM_33
 #  define DEFAULT_PIN_SND GPIO_NUM_4
+# elif defined(ARDUINO_ESP32C3_DEV) && INCLUDE_FRANKLESS
+   /* Sparkleiot XH-C3F (ESP32-C3, the ESP-12F's footprint) on the
+    * frankless-wifi carrier, or wired as the ESP-12F: the pads the ESP-12F
+    * build uses, under the C3's names. UART0 on RXD0/TXD0 (IO20/IO21, pads
+    * 21/22); CTS IO5 (pad 7, from the terminal's RTS), RTS IO10 (pad 16, to
+    * its CTS; the carrier's pull-down is harmless here), DCD IO3 (pad 5),
+    * DTR IO4 (pad 6), through the GPIO matrix (serout.ino's
+    * uart_set_pin). IO9 (pad 18) is the boot strap, IO8 and IO2 pulled up;
+    * IO18/IO19 are the USB. RI, DSR, the sound and pulse pins: off (11,
+    * the flash's, is never supported). */
+#  undef INCLUDE_SD_SHELL
+#  undef PIN_FACTORY_RESET
+#  undef DEFAULT_FCT
+#  define DEFAULT_FCT FCT_RTSCTS
+#  undef DEFAULT_BAUD_RATE
+#  define DEFAULT_BAUD_RATE 115200   // the terminal's default
+#  define FIXED_FLOW_PINS 1          // saved S49/S51 ignored, ATS49/ATS51 take no other pin
+#  define FIXED_MODEM_PINS 1         // and S47/S53/S55/S57 (DCD/RI/DTR/DSR)
+#  define DEFAULT_PIN_DCD GPIO_NUM_3
+#  define DEFAULT_PIN_CTS GPIO_NUM_5
+#  define DEFAULT_PIN_RTS GPIO_NUM_10
+#  define DEFAULT_PIN_DTR GPIO_NUM_4
+#  define DEFAULT_PIN_RI 11
+#  define DEFAULT_PIN_DSR 11
+#  define DEFAULT_PIN_SND 11
+#  define DEFAULT_PIN_OTH 11
 # elif defined(ARDUINO_ESP32C3_DEV)   /* Configuration for the Esp32C3 4MB Dev Board */
 #  undef INCLUDE_SD_SHELL
 #  undef PIN_FACTORY_RESET
@@ -185,6 +211,15 @@ const char compile_date[] = __DATE__ " " __TIME__;
 #  define DEFAULT_FCT FCT_RTSCTS     // terminal RTS GP23 -> GPIO13 (U0CTS), GPIO15 (U0RTS) -> terminal CTS GP22
 #  undef DEFAULT_BAUD_RATE
 #  define DEFAULT_BAUD_RATE 115200   // the terminal's default
+   /* DCD on GPIO14, the frankless-wifi carrier's (module pad 5, to J1.6
+    * GP26), where an XH-C3F has its IO3: the same pad for both modules.
+    * GPIO14 was RI's, which nothing wires: off (11, the flash's pin, is
+    * never supported). DTR stays GPIO12 (pad 6). */
+#  undef DEFAULT_PIN_DCD
+#  define DEFAULT_PIN_DCD 14
+#  undef DEFAULT_PIN_RI
+#  define DEFAULT_PIN_RI 11
+#  define FIXED_MODEM_PINS 1         // DCD/DTR/RI/DSR: saved pins ignored, ATS47/53/55/57 take no other
    /* FRANKLESS_HW_FLOW (default 1; scripts/build.sh FRANKLESS_HW_FLOW=0 for
     * the older wiring, CTS GPIO5 / RTS GPIO4 in software): CTS and RTS on
     * the UART's own pins, GPIO13 (U0CTS) and GPIO15 (U0RTS), fixed: saved
@@ -210,9 +245,10 @@ const char compile_date[] = __DATE__ " " __TIME__;
 # define echoEOLN(...) serial.prints(EOLN)
 #endif
 
-#if INCLUDE_FRANKLESS && defined(ZIMODEM_ESP8266)
+#if INCLUDE_FRANKLESS
 /* No AT&U in the Frankless build: it is on no update site (Zimodem's would
- * install the stock firmware, without the Frankless's flow control).
+ * install the stock firmware, without the Frankless's flow control; on an
+ * ESP32 Zimodem's "guru2" image, built for another board).
  * dvi-feather-terminal's releases carry the image (modem/zimodem.bin). */
 # undef INCLUDE_OTH_UPDATES
 # define INCLUDE_OTH_UPDATES false
@@ -661,7 +697,13 @@ void setup()
 #ifdef ZIMODEM_ESP32
   DBSerial.begin(115200); //the debug port
   DBSerial.setDebugOutput(true);
-# ifdef ARDUINO_ESP32S3_DEV
+# if defined(ARDUINO_ESP32C3_DEV)
+    // GPIO0-10 and the USB pair 18/19; 11-17 are the flash's, 20/21 UART0's
+    for(int i=0;i<=10;i++)
+      pinSupport[i]=true;
+    pinSupport[18]=true;
+    pinSupport[19]=true;
+# elif defined(ARDUINO_ESP32S3_DEV)
     for(int i=1;i<=21;i++)
       pinSupport[i]=true;
 

@@ -488,6 +488,14 @@ void ZCommand::setOptionsFromSavedConfig(String configArguments[])
   pinModeDecoder(configArguments[CFG_RIMODE],&riActive,&riInactive,DEFAULT_RI_ACTIVE,DEFAULT_RI_INACTIVE);
   pinModeDecoder(configArguments[CFG_DTRMODE],&dtrActive,&dtrInactive,DEFAULT_DTR_ACTIVE,DEFAULT_DTR_INACTIVE);
   pinModeDecoder(configArguments[CFG_DSRMODE],&dsrActive,&dsrInactive,DEFAULT_DSR_ACTIVE,DEFAULT_DSR_INACTIVE);
+#ifdef FIXED_MODEM_PINS
+  // the build fixes DCD/DTR/RI/DSR too (Frankless): the module's wiring is
+  // the build's, so saved pins from an earlier build or wiring do not count
+  configArguments[CFG_DCDPIN] = "";
+  configArguments[CFG_RIPIN] = "";
+  configArguments[CFG_DTRPIN] = "";
+  configArguments[CFG_DSRPIN] = "";
+#endif
   if(configArguments[CFG_DCDPIN].length()>0)
   {
     pinDCD = atoi(configArguments[CFG_DCDPIN].c_str());
@@ -2357,6 +2365,11 @@ ZResult ZCommand::setStatusRegister(const int snum, const int sval, int *crc8, c
    break;
  }
  case 47:
+#ifdef FIXED_MODEM_PINS
+   if(sval != DEFAULT_PIN_DCD) // fixed by the build
+     result=ZERROR;
+   else
+#endif
    if((sval >= 0) && (sval <= MAX_PIN_NO) && pinSupport[sval])
    {
      pinDCD=sval;
@@ -2420,6 +2433,11 @@ ZResult ZCommand::setStatusRegister(const int snum, const int sval, int *crc8, c
    result=ZOK;
    break;
  case 53:
+#ifdef FIXED_MODEM_PINS
+   if(sval != DEFAULT_PIN_RI) // fixed by the build
+     result=ZERROR;
+   else
+#endif
    if((sval >= 0) && (sval <= MAX_PIN_NO) && pinSupport[sval])
    {
      pinRI=sval;
@@ -2435,6 +2453,11 @@ ZResult ZCommand::setStatusRegister(const int snum, const int sval, int *crc8, c
    result=ZOK;
    break;
  case 55:
+#ifdef FIXED_MODEM_PINS
+   if(sval != DEFAULT_PIN_DTR) // fixed by the build
+     result=ZERROR;
+   else
+#endif
    if((sval >= 0) && (sval <= MAX_PIN_NO) && pinSupport[sval])
    {
      pinDTR=sval;
@@ -2450,6 +2473,11 @@ ZResult ZCommand::setStatusRegister(const int snum, const int sval, int *crc8, c
    result=ZOK;
    break;
  case 57:
+#ifdef FIXED_MODEM_PINS
+   if(sval != DEFAULT_PIN_DSR) // fixed by the build
+     result=ZERROR;
+   else
+#endif
    if((sval >= 0) && (sval <= MAX_PIN_NO) && pinSupport[sval])
    {
      pinDSR=sval;

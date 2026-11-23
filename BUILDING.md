@@ -17,6 +17,37 @@ scripts/cli.sh ...           # the pinned arduino-cli with this repo's config
 with `FQBN=...`, e.g. `eesz=1M160` for a 1 MB ESP-01. Zimodem only enables
 GPIO4/5 (RTS/CTS) and GPIO9-16 on modules with at least 4 MB of flash.
 
+### The XH-C3F (ESP32-C3)
+
+**Not yet tested on hardware** (2026-11-23): it builds, but no XH-C3F has
+run it yet.
+
+`MODULE=xhc3f` builds for the Sparkleiot XH-C3F, an ESP32-C3 module in the
+ESP-12F's footprint (the frankless-wifi carrier takes either). It needs the
+ESP32 core 2.0.17 (the README's), about 1.5-2 GB with its compilers:
+
+```sh
+scripts/setup-toolchain.sh esp32            # (esp8266 is the default)
+MODULE=xhc3f scripts/build.sh               # -> build/zimodem.ino.merged.bin
+```
+
+ESP32C3 Dev Module at 160 MHz, DIO flash at 80 MHz, 4 MB, "Huge APP"
+partitions (a 3 MB app without OTA, as AT&U is off, and 1 MB of SPIFFS),
+USB CDC off so UART0 (RXD0/TXD0) is the modem's port. The image is four
+parts: bootloader at 0x0, partition table at 0x8000, `boot_app0` at
+0xe000, the app at 0x10000; `zimodem.ino.merged.bin` is all of them, to
+flash at 0x0. IO9 held low across a reset (EN) starts the C3's boot loader;
+IO8 must be high then. Through the C3's own USB (pads 19/20, IO18/19) or a
+USB-serial adapter on RXD0/TXD0:
+
+```sh
+ESPTOOL="python3 $(ls -d .arduino15/packages/esp32/tools/esptool_py/*/esptool.py | tail -1)"
+$ESPTOOL --chip esp32c3 --port /dev/ttyACM0 erase_flash
+$ESPTOOL --chip esp32c3 --port /dev/ttyACM0 write_flash 0 build/zimodem.ino.merged.bin
+```
+
+Its boot loader talks at 115200, not the ESP8266's 74880.
+
 ## Flashing
 
 Hold GPIO0 low across a reset to enter the boot loader (unless the adapter
@@ -91,8 +122,26 @@ Header J8 (UART1, 3.3 V; pins 1-6: 3V3, GND, RTS, CTS, RX, TX):
 | 5 RX (GP21, in) | TXD (GPIO1) |
 | 6 TX (GP20, out) | RXD (GPIO3) |
 
-DTR/DSR/DCD/RI stay unconnected (leave S63=0). Add 100-470 uF at the
-module for the transmit current peaks.
+and on header J1, the modem lines (the terminal sets S63=2 itself; by hand,
+leave S63=0 until something drives DTR):
+
+| J1 | ESP-12F | XH-C3F |
+|---|---|---|
+| 6 DCD (GP26, in) | GPIO14 (pad 5) | IO3 |
+| 5 DTR (GP27, out) | GPIO12 (pad 6) | IO4 |
+| 8 RST (GP24, open drain) | RST (pad 1), pull-up | EN, pull-up (+1 uF) |
+| 7 BOOT (GP25, open drain) | GPIO0 (pad 18), pull-up | IO9, pull-up |
+
+DCD is GPIO14 in the Frankless build (stock: GPIO2), the frankless-wifi
+carrier's pad 5; GPIO14 was RI's, which is off (the Frankless build has no
+RI or DSR). The build fixes these pins as it fixes CTS/RTS
+(FIXED_MODEM_PINS): saved S47/S53/S55/S57 values are ignored and ATS47,
+ATS53, ATS55 and ATS57 refuse other pins, so the module's wiring is the
+build's and nothing has to set it. Until the carrier DCD was GPIO4: a
+module wired so needs its wire moved to GPIO14. On the XH-C3F, J8's flow control goes to
+IO5 (CTS, pad 7) and IO10 (RTS, pad 16), the same pads as GPIO13/15, and its
+IO8 (pad 17) needs a pull-up. Add 100-470 uF at the module for the transmit
+current peaks.
 
 GPIO13 and GPIO15 are the UART's own CTS and RTS, so with RTS/CTS flow
 control the UART stops sending within a byte by itself and Zimodem fills
@@ -106,6 +155,11 @@ reset. The Frankless build fixes them there
 ATS51 refuse other pins, and DSR (GPIO13 in stock Zimodem) is off. GPIO15
 must be low when the module resets or it does not boot from flash:
 carrier boards have the pull-down, a bare module needs it added.
+
+The XH-C3F build fixes its CTS and RTS the same way (IO5 and IO10, routed
+to UART0 through the GPIO matrix: any pins would do, these are the ESP-12F's
+pads); the ESP32's UART driver does the hardware flow control
+(serout.ino's uart_set_hw_flow_ctrl).
 
 The earlier wiring (RTS GP23 -> GPIO5, CTS GP22 <- GPIO4, read and
 driven in software) needs a build with `FRANKLESS_HW_FLOW=0
