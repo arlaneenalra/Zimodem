@@ -127,6 +127,7 @@ const char compile_date[] = __DATE__ " " __TIME__;
     * uart_set_pin). IO9 (pad 18) is the boot strap, IO8 and IO2 pulled up;
     * IO18/IO19 are the USB. RI, DSR, the sound and pulse pins: off (11,
     * the flash's, is never supported). */
+#  define FRANKLESS_MODULE "xhc3f"   // ATI13: the module, as the terminal's board header names it
 #  undef INCLUDE_SD_SHELL
 #  undef PIN_FACTORY_RESET
 #  undef DEFAULT_FCT
@@ -207,6 +208,7 @@ const char compile_date[] = __DATE__ " " __TIME__;
 # define DEFAULT_PIN_OTH -1 // pulse pin
 # define DEFAULT_FCT FCT_DISABLED
 # if INCLUDE_FRANKLESS               /* ESP-12F on the Frankless's J8 header (dvi-feather-terminal) */
+#  define FRANKLESS_MODULE "esp12f"  // ATI13: the module, as the terminal's board header names it
 #  undef DEFAULT_FCT
 #  define DEFAULT_FCT FCT_RTSCTS     // terminal RTS GP23 -> GPIO13 (U0CTS), GPIO15 (U0RTS) -> terminal CTS GP22
 #  undef DEFAULT_BAUD_RATE

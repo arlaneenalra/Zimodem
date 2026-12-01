@@ -106,6 +106,11 @@ build), and whether boot mounted SPIFFS or formatted it and which config
 file it read, and its length. Ask straight after the restart: a power
 cycle replaces it.
 
+`ATI13` (Frankless builds, both chips) answers with the module the build
+is for, `esp12f` or `xhc3f` (`FRANKLESS_MODULE` in `zimodem.ino`), the
+names the terminal's board header and its `ZIMODEM.ZMI` use; the
+terminal's start-up asks it to know which module is fitted.
+
 The update replaces only the program; saved settings (SPIFFS) stay. The
 image is not signed: anyone who can type AT commands can install any image.
 

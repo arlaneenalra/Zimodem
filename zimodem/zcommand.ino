@@ -1041,6 +1041,13 @@ ZResult ZCommand::doInfoCommand(int vval, uint8_t *vbuf, int vlen, bool isNumber
     break;
   }
 #endif
+#ifdef FRANKLESS_MODULE
+  case 13:
+    // The module this build is for ("esp12f", "xhc3f"): the terminal's
+    // start-up asks, so it knows which one is fitted without guessing.
+    serial.printf("%s%s",FRANKLESS_MODULE,EOLN.c_str());
+    break;
+#endif
   default:
     return ZERROR;
   }
