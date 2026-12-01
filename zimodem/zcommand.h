@@ -19,6 +19,8 @@ static const char *CONFIG_FILE_OLD = "/zconfig.txt";
 static const char *CONFIG_FILE     = "/zconfig_v2.txt";
 #define ZI_STATE_MACHINE_LEN 7
 #define DEFAULT_TERMTYPE "Zimodem"
+#define DEFAULT_TERMCOLS 80
+#define DEFAULT_TERMROWS 24
 #define DEFAULT_BUSYMSG "\r\nBUSY\r\n7\r\n"
 
 static void parseHostInfo(uint8_t *vbuf, char **hostIp, int *port, char **username, char **password);

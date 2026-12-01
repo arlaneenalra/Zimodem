@@ -358,6 +358,8 @@ static PhoneBookEntry *phonebook = null;
 static bool pinSupport[MAX_PIN_NO];
 static int pinCache[MAX_PIN_NO];
 static String termType = DEFAULT_TERMTYPE;
+static int termCols = DEFAULT_TERMCOLS; // AT&S"43=COLSxROWS": the SSH pty's size
+static int termRows = DEFAULT_TERMROWS;
 static String busyMsg = DEFAULT_BUSYMSG;
 #if INCLUDE_OTH_UPDATES
 static String updateUrl = DEFAULT_UPDATE_URL;

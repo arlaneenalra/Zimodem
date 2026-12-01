@@ -215,6 +215,8 @@ void ZCommand::setConfigDefaults()
   setCharArray(&stateMachine,"");
   machineState = stateMachine;
   termType = DEFAULT_TERMTYPE;
+  termCols = DEFAULT_TERMCOLS;
+  termRows = DEFAULT_TERMROWS;
   busyMsg = DEFAULT_BUSYMSG;
 #if INCLUDE_OTH_UPDATES
   updateUrl = DEFAULT_UPDATE_URL;
@@ -3544,6 +3546,23 @@ ZResult ZCommand::doSerialCommand()
                       result=ZOK;
                     }
                     break;
+                  case 43: // the SSH pty's size, COLSxROWS (not saved)
+                  {
+                    int cols = 0;
+                    int rows = 0;
+                    char x = 0;
+                    if((sscanf(eq,"%d%c%d",&cols,&x,&rows) != 3)
+                    ||((x != 'x')&&(x != 'X'))
+                    ||(cols < 1)||(cols > 1000)||(rows < 1)||(rows > 1000))
+                      result=ZERROR;
+                    else
+                    {
+                      termCols = cols;
+                      termRows = rows;
+                      result=ZOK;
+                    }
+                    break;
+                  }
                   default:
                     result=ZERROR;
                     break;

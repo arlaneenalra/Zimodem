@@ -109,12 +109,13 @@ int WiFiSSHClient::connect(IPAddress ip, uint16_t port)
   }
   // stderr with stdout: unread, its packets would stay in the heap
   libssh2_channel_handle_extended_data2(channel, LIBSSH2_CHANNEL_EXTENDED_DATA_MERGE);
-  // the terminal type (AT&S"41=..."), vt100 until one is set
+  // the terminal type (AT&S"41=..."), vt100 until one is set, and the
+  // size (AT&S"43=COLSxROWS", 80x24 by default)
   const char *term = termType.c_str();
   if((*term == 0) || (strcmp(term, DEFAULT_TERMTYPE) == 0))
     term = "vt100";
   if(libssh2_channel_request_pty_ex(channel, term, strlen(term), NULL, 0,
-                                    80, 24, 0, 0))
+                                    termCols, termRows, 0, 0))
   {
     debugPrintf("wifisshclient: failed pty\n\r");
     closeSSH();
