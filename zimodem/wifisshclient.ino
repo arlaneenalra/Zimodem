@@ -43,6 +43,8 @@ void WiFiSSHClient::closeSSH()
     close(sock);
     sock = null;
   }
+  ibufHead = 0;
+  ibufSz = 0;
 }
 
 WiFiSSHClient &WiFiSSHClient::operator=(const WiFiSSHClient &other)
@@ -52,6 +54,7 @@ WiFiSSHClient &WiFiSSHClient::operator=(const WiFiSSHClient &other)
   sock = other.sock;
   session = other.session;
   channel = other.channel;
+  ibufHead = other.ibufHead;
   ibufSz = other.ibufSz;
   memcpy(ibuf, other.ibuf, INTERNAL_BUF_SIZE);
   return *this;
@@ -72,8 +75,18 @@ int WiFiSSHClient::connect(IPAddress ip, uint16_t port)
   sin.sin_port = htons(port);
   sin.sin_addr.s_addr = ip;
   if(::connect(sock, (struct sockaddr*)(&sin), sizeof(struct sockaddr_in)) != 0)
+  {
+    closeSSH();
     return false;
+  }
   session = libssh2_session_init();
+  if(!session)
+  {
+    closeSSH();
+    return false;
+  }
+  // a blocking call (the log-in, a write) gives up rather than hang
+  libssh2_session_set_timeout(session, 30000);
   if(libssh2_session_handshake(session, sock))
   {
     debugPrintf("wifisshclient: failed handshake\n\r");
@@ -86,14 +99,22 @@ int WiFiSSHClient::connect(IPAddress ip, uint16_t port)
     closeSSH();
     return false;
   }
-  channel = libssh2_channel_open_session(session);
+  channel = libssh2_channel_open_ex(session, "session", sizeof("session") - 1,
+                                    CHANNEL_WINDOW, CHANNEL_PACKET, NULL, 0);
   if(!channel)
   {
     debugPrintf("wifisshclient: failed session\n\r");
     closeSSH();
     return false;
   }
-  if(libssh2_channel_request_pty(channel, "vanilla")) 
+  // stderr with stdout: unread, its packets would stay in the heap
+  libssh2_channel_handle_extended_data2(channel, LIBSSH2_CHANNEL_EXTENDED_DATA_MERGE);
+  // the terminal type (AT&S"41=..."), vt100 until one is set
+  const char *term = termType.c_str();
+  if((*term == 0) || (strcmp(term, DEFAULT_TERMTYPE) == 0))
+    term = "vt100";
+  if(libssh2_channel_request_pty_ex(channel, term, strlen(term), NULL, 0,
+                                    80, 24, 0, 0))
   {
     debugPrintf("wifisshclient: failed pty\n\r");
     closeSSH();
@@ -104,10 +125,8 @@ int WiFiSSHClient::connect(IPAddress ip, uint16_t port)
     closeSSH();
     return false;
   }
-  ssize_t err = libssh2_channel_read(channel, ibuf, INTERNAL_BUF_SIZE);
-  if((err > 0) && (err != LIBSSH2_ERROR_EAGAIN)) {
-    ibufSz += err;
-  }
+  intern_buffer_fill();
+  return true;
 }
 int WiFiSSHClient::connect(IPAddress ip, uint16_t port, int32_t timeout_ms)
 {
@@ -225,28 +244,42 @@ void WiFiSSHClient::setLogin(String username, String password)
   _password = password;
 }
 
+// Reads more from the channel only once ibuf has been handed out: the
+// stream loop asks available() and read() for every byte, and a
+// libssh2_channel_read each time (and moving the rest of ibuf down)
+// made SSH crawl.
 void WiFiSSHClient::intern_buffer_fill()
 {
-  if((session != null) && (channel != null))
+  if(ibufHead < ibufSz)
+    return;
+  ibufHead = 0;
+  ibufSz = 0;
+  if((session == null) || (channel == null))
+    return;
+  libssh2_session_set_blocking(session, 0);
+  ssize_t got = libssh2_channel_read(channel, ibuf, INTERNAL_BUF_SIZE);
+  // A read can leave its window adjustment half sent (EAGAIN, outbound).
+  // libssh2 then refuses any other packet (a write) until the same call
+  // completes it, so finish it here.
+  for(int tries = 0;
+      (got == LIBSSH2_ERROR_EAGAIN)
+      && (libssh2_session_block_directions(session) & LIBSSH2_SESSION_BLOCK_OUTBOUND)
+      && (tries < 200);
+      tries++)
   {
-    const size_t bufRemain = INTERNAL_BUF_SIZE - ibufSz;
-    if(bufRemain > 0)
-    {
-      libssh2_session_set_blocking(session, 0);
-      ssize_t err = libssh2_channel_read(channel, ibuf + ibufSz, bufRemain);
-      libssh2_session_set_blocking(session, 1);
-      if((err > 0) && (err != LIBSSH2_ERROR_EAGAIN)) {
-        ibufSz += err;
-      }
-    }
+    delay(5);
+    got = libssh2_channel_read(channel, ibuf, INTERNAL_BUF_SIZE);
   }
+  libssh2_session_set_blocking(session, 1);
+  if(got > 0)
+    ibufSz = (size_t)got;
 }
 
 int WiFiSSHClient::peek()
 {
   intern_buffer_fill();
-  if(ibufSz > 0)
-    return ibuf[0];
+  if(ibufHead < ibufSz)
+    return (uint8_t)ibuf[ibufHead];
   return -1;
 }
 
@@ -264,11 +297,24 @@ int WiFiSSHClient::read()
   return -1;
 }
 
+// Blocking: a channel write can take less than all of it (the server's
+// window); an error is 0 bytes, not a negative count cast to size_t.
 size_t WiFiSSHClient::write(const uint8_t *buf, size_t size)
 {
-  if(channel != null)
-    return libssh2_channel_write(channel, (const char *)buf, size);
-  return 0;
+  if(channel == null)
+    return 0;
+  size_t sent = 0;
+  while(sent < size)
+  {
+    ssize_t rc = libssh2_channel_write(channel, (const char *)buf + sent, size - sent);
+    if(rc <= 0)
+    {
+      debugPrintf("wifisshclient: write failed %d\n\r", (int)rc);
+      break;
+    }
+    sent += (size_t)rc;
+  }
+  return sent;
 }
 
 int WiFiSSHClient::read(uint8_t *buf, size_t size)
@@ -277,15 +323,13 @@ int WiFiSSHClient::read(uint8_t *buf, size_t size)
   while(bytesRead < size)
   {
     intern_buffer_fill();
-    if(ibufSz == 0)
+    if(ibufHead >= ibufSz)
       break;
     size_t bytesToTake = size - bytesRead;
-    if(bytesToTake > ibufSz)
-      bytesToTake = ibufSz;
-    memcpy(buf, ibuf, bytesToTake);
-    if(ibufSz > bytesToTake) // if there are still buffer bytes remaining
-      memcpy(ibuf, ibuf + bytesToTake, ibufSz - bytesToTake);
-    ibufSz -= bytesToTake;
+    if(bytesToTake > ibufSz - ibufHead)
+      bytesToTake = ibufSz - ibufHead;
+    memcpy(buf + bytesRead, ibuf + ibufHead, bytesToTake);
+    ibufHead += bytesToTake;
     bytesRead += bytesToTake;
   }
   return (int)bytesRead;
@@ -294,15 +338,13 @@ int WiFiSSHClient::read(uint8_t *buf, size_t size)
 int WiFiSSHClient::available()
 {
   intern_buffer_fill();
-  return ibufSz;
+  return (int)(ibufSz - ibufHead);
 }
 
 uint8_t WiFiSSHClient::connected()
 {
-  if(ibufSz > 0)
-    return true;
   intern_buffer_fill();
-  if(ibufSz > 0)
+  if(ibufHead < ibufSz)
     return true;
   if(channel == null)
     return false;

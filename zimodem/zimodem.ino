@@ -692,6 +692,14 @@ static bool checkPlusPlusPlusEscape()
   return false;
 }
 
+#if INCLUDE_FRANKLESS && INCLUDE_SSH
+/* loop() runs SSH's key exchange (and rekeys) in libssh2 and mbedTLS, deep
+ * under the stream mode: more than the core's 8 KB loop task stack. Here,
+ * after the headers: arduino-cli puts its prototypes before the first
+ * function. */
+SET_LOOP_TASK_STACK_SIZE(16 * 1024);
+#endif
+
 void setup() 
 {
   for(int i=0;i<MAX_PIN_NO;i++)

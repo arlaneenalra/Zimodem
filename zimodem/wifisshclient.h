@@ -29,7 +29,13 @@ protected:
   LIBSSH2_SESSION *session = null;
   LIBSSH2_CHANNEL *channel = null;
   static const size_t INTERNAL_BUF_SIZE = 1024;
-  size_t ibufSz = 0;
+  // The channel's receive window and largest packet: libssh2 reads every
+  // packet waiting on the socket into the heap before it hands any out,
+  // so the window bounds that (its default, 2 MB, can exhaust the heap).
+  static const unsigned int CHANNEL_WINDOW = 16384;
+  static const unsigned int CHANNEL_PACKET = 4096;
+  size_t ibufHead = 0; // the next byte to hand out
+  size_t ibufSz = 0;   // the end of the bytes in ibuf
   char ibuf[INTERNAL_BUF_SIZE];
 
   bool finishLogin();
