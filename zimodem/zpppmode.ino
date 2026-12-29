@@ -35,57 +35,6 @@ static const uint16_t fcstab[256] = {
   0x7bc7, 0x6a4e, 0x58d5, 0x495c, 0x3de3, 0x2c6a, 0x1ef1, 0x0f78
 };
 
-static err_t ppp_wifi_output_hook(struct netif *netif, struct pbuf *p, const ip4_addr_t *ipaddr)
-{
-  if(pppMode.original_wifi_output != NULL)
-    return pppMode.original_wifi_output(netif, p, ipaddr);
-  return ERR_OK;
-}
-
-static err_t ppp_wifi_input_hook(struct pbuf *p, struct netif *inp)
-{
-  if((p != NULL) && (p->len >= 34))
-  {
-    uint8_t *payload = (uint8_t *)p->payload;
-    uint8_t *data = payload + 14;
-    uint8_t ip_version = (data[0] >> 4) & 0x0F;
-
-    if(ip_version == 4)
-    {
-      uint32_t dest_ip = (data[16] << 24) | (data[17] << 16) | (data[18] << 8) | data[19];
-
-      IPAddress wifiIP = WiFi.localIP();
-      uint32_t our_ip = ((uint32_t)wifiIP[0] << 24) | ((uint32_t)wifiIP[1] << 16) |
-                        ((uint32_t)wifiIP[2] << 8) | (uint32_t)wifiIP[3];
-      if(dest_ip == our_ip)
-      {
-        pbuf_remove_header(p, 14);
-        if(baudRate >= 57600)
-          pppMode.sendPacketToSerial(p);
-        else
-        if((dest_ip & 0xF0000000) != 0xE0000000 && dest_ip != 0xFFFFFFFF)
-          pppMode.sendPacketToSerial(p);
-        pbuf_free(p);
-        return ERR_OK;
-      }
-    }
-  }
-
-  if(pppMode.original_wifi_input != NULL)
-    return pppMode.original_wifi_input(p, inp);
-
-  return ERR_OK;
-}
-
-static err_t ppp_netif_init(struct netif *netif)
-{
-  netif->name[0] = 'p';
-  netif->name[1] = 'p';
-  netif->mtu = 1500;
-  netif->flags = NETIF_FLAG_BROADCAST | NETIF_FLAG_LINK_UP;
-  return ERR_OK;
-}
-
 uint16_t ZPPPMode::calculateFCS(uint8_t *data, int len)
 {
   uint16_t fcs = 0xFFFF;
@@ -167,9 +116,11 @@ void ZPPPMode::sendPPPFrame(uint16_t protocol, uint8_t *data, int len)
 }
 
 
-void ZPPPMode::sendLCPPacket(uint8_t code, uint8_t id, uint8_t *data, int len)
+void ZPPPMode::sendControlPacket(uint16_t protocol, uint8_t code, uint8_t id, uint8_t *data, int len)
 {
   uint8_t packet[1500];
+  if(len > (int)sizeof(packet) - 4)
+    len = sizeof(packet) - 4;
   packet[0] = code;
   packet[1] = id;
   packet[2] = ((len + 4) >> 8) & 0xFF;
@@ -177,27 +128,70 @@ void ZPPPMode::sendLCPPacket(uint8_t code, uint8_t id, uint8_t *data, int len)
   if(len > 0)
     memcpy(packet + 4, data, len);
 
-  sendPPPFrame(PPP_PROTOCOL_LCP, packet, len + 4);
+  sendPPPFrame(protocol, packet, len + 4);
+}
+
+void ZPPPMode::sendLCPPacket(uint8_t code, uint8_t id, uint8_t *data, int len)
+{
+  sendControlPacket(PPP_PROTOCOL_LCP, code, id, data, len);
 }
 
 void ZPPPMode::sendIPCPPacket(uint8_t code, uint8_t id, uint8_t *data, int len)
 {
-  uint8_t packet[1500];
-  packet[0] = code;
-  packet[1] = id;
-  packet[2] = ((len + 4) >> 8) & 0xFF;
-  packet[3] = (len + 4) & 0xFF;
-  if(len > 0)
-    memcpy(packet + 4, data, len);
+  sendControlPacket(PPP_PROTOCOL_IPCP, code, id, data, len);
+}
 
-  sendPPPFrame(PPP_PROTOCOL_IPCP, packet, len + 4);
+// The answer to a Configure-Request's options (RFC 1661, 5.2 - 5.4), and the
+// options that go into it: a Reject with those the modem does not have, else a
+// Nak with the address the host is to use, else an Ack.  0: malformed.
+uint8_t ZPPPMode::answerOptions(uint16_t protocol, uint8_t *data, int len, uint8_t *answer, int *answerLen)
+{
+  uint8_t code = LCP_CONF_ACK;
+  *answerLen = 0;
+  for(int i = 0; i < len; i += data[i + 1])
+  {
+    if((i + 2 > len) || (data[i + 1] < 2) || (i + data[i + 1] > len))
+      return 0;
+    uint8_t *opt = data + i;
+    uint8_t want = LCP_CONF_ACK;
+    uint8_t ip[4];
+    if(protocol == PPP_PROTOCOL_LCP)
+    {
+      // MRU, character map, magic number; protocol and address field
+      // compression only say what the host can receive: no harm in that.
+      if((opt[0] != 1) && (opt[0] != 2) && (opt[0] != 5) && (opt[0] != 7) && (opt[0] != 8))
+        want = LCP_CONF_REJ;
+    }
+    else
+    if((opt[0] != 3) || (opt[1] != 6)) // an ip address is all there is
+      want = LCP_CONF_REJ;
+    else
+    {
+      IPAddress wifiIP = WiFi.localIP();
+      for(int b = 0; b < 4; b++)
+        ip[b] = wifiIP[b];
+      if(memcmp(opt + 2, ip, 4) != 0)
+        want = LCP_CONF_NAK;
+    }
+    if((want == LCP_CONF_REJ && code != LCP_CONF_REJ)
+    || (want == LCP_CONF_NAK && code == LCP_CONF_ACK))
+    {
+      code = want; // only the options that are the reason for it
+      *answerLen = 0;
+    }
+    if(want == code)
+    {
+      memcpy(answer + *answerLen, opt, opt[1]);
+      if(want == LCP_CONF_NAK)
+        memcpy(answer + *answerLen + 2, ip, 4);
+      *answerLen += opt[1];
+    }
+  }
+  return code;
 }
 
 void ZPPPMode::handleLCP(uint8_t *data, int len)
 {
-  if(len < 4)
-    return;
-
   uint8_t code = data[0];
   uint8_t id = data[1];
 
@@ -206,20 +200,39 @@ void ZPPPMode::handleLCP(uint8_t *data, int len)
   switch(code)
   {
     case LCP_CONF_REQ:
-      sendLCPPacket(LCP_CONF_ACK, id, data + 4, len - 4);
-      if(!lcpOpened)
+    {
+      uint8_t answer[256];
+      int answerLen;
+      if(len - 4 > (int)sizeof(answer))
+        return;
+      uint8_t reply = answerOptions(PPP_PROTOCOL_LCP, data + 4, len - 4, answer, &answerLen);
+      if(reply == 0)
+        return;
+      if(state == PPP_OPENED) // the host starts anew
+      {
+        state = PPP_ESTABLISH;
+        lcpOpened = false;
+        ipcpOpened = false;
+      }
+      sendLCPPacket(reply, id, answer, answerLen);
+      if((reply == LCP_CONF_ACK) && !lcpOpened)
       {
         lcpOpened = true;
         lcpId++;
         sendLCPPacket(LCP_CONF_REQ, lcpId, NULL, 0);
       }
       break;
+    }
     case LCP_CONF_ACK:
       if(lcpOpened)
         state = PPP_OPENED;
       break;
     case LCP_ECHO_REQ:
-      sendLCPPacket(LCP_ECHO_REPLY, id, data + 4, len - 4);
+      if(len >= 8)
+      {
+        memset(data + 4, 0, 4); // the modem's magic number: it asked for none
+        sendLCPPacket(LCP_ECHO_REPLY, id, data + 4, len - 4);
+      }
       break;
     case LCP_TERM_REQ:
       sendLCPPacket(LCP_TERM_ACK, id, NULL, 0);
@@ -230,9 +243,6 @@ void ZPPPMode::handleLCP(uint8_t *data, int len)
 
 void ZPPPMode::handleIPCP(uint8_t *data, int len)
 {
-  if(len < 4)
-    return;
-
   uint8_t code = data[0];
   uint8_t id = data[1];
 
@@ -242,37 +252,16 @@ void ZPPPMode::handleIPCP(uint8_t *data, int len)
   {
     case LCP_CONF_REQ:
     {
-      uint8_t response[256];
-      int respLen = 0;
-      int i = 4;
-      bool nak = false;
+      uint8_t answer[256];
+      int answerLen;
+      if(len - 4 > (int)sizeof(answer))
+        return;
+      uint8_t reply = answerOptions(PPP_PROTOCOL_IPCP, data + 4, len - 4, answer, &answerLen);
+      if(reply == 0)
+        return;
+      sendIPCPPacket(reply, id, answer, answerLen);
 
-      while(i < len)
-      {
-        uint8_t optType = data[i];
-        uint8_t optLen = data[i + 1];
-
-        if(optType == 3)
-        {
-          IPAddress wifiIP = WiFi.localIP();
-          response[respLen++] = 3;
-          response[respLen++] = 6;
-          response[respLen++] = wifiIP[0];
-          response[respLen++] = wifiIP[1];
-          response[respLen++] = wifiIP[2];
-          response[respLen++] = wifiIP[3];
-        }
-        else
-        {
-          memcpy(response + respLen, data + i, optLen);
-          respLen += optLen;
-        }
-        i += optLen;
-      }
-
-      sendIPCPPacket(LCP_CONF_ACK, id, response, respLen);
-
-      if(!ipcpOpened)
+      if((reply == LCP_CONF_ACK) && !ipcpOpened)
       {
         ipcpOpened = true;
         ipcpId++;
@@ -288,6 +277,11 @@ void ZPPPMode::handleIPCP(uint8_t *data, int len)
       }
       break;
     }
+    case LCP_CONF_NAK:
+    case LCP_CONF_REJ: // the host does not like the modem's address: it needs none
+      ipcpId++;
+      sendIPCPPacket(LCP_CONF_REQ, ipcpId, NULL, 0);
+      break;
     case LCP_CONF_ACK:
       debugPrintf("PPP: IPCP opened, IP forwarding active\n");
       break;
@@ -299,7 +293,7 @@ void ZPPPMode::handleIPPacket(uint8_t *data, int len)
   if(state != PPP_OPENED || !ipcpOpened)
     return;
 
-  injectPacketToNetwork(data, len);
+  hostNet.send(data, len);
 }
 
 void ZPPPMode::processPPPFrame(uint8_t *data, int len)
@@ -323,6 +317,14 @@ void ZPPPMode::processPPPFrame(uint8_t *data, int len)
   uint8_t *payload = data + 4;
   int payloadLen = len - 6;
 
+  if((protocol == PPP_PROTOCOL_LCP) || (protocol == PPP_PROTOCOL_IPCP))
+  {
+    int packetLen = (payloadLen < 4) ? 0 : ((payload[2] << 8) | payload[3]);
+    if((packetLen < 4) || (packetLen > payloadLen))
+      return;
+    payloadLen = packetLen; // without any padding
+  }
+
   switch(protocol)
   {
     case PPP_PROTOCOL_LCP:
@@ -333,6 +335,10 @@ void ZPPPMode::processPPPFrame(uint8_t *data, int len)
       break;
     case PPP_PROTOCOL_IP:
       handleIPPacket(payload, payloadLen);
+      break;
+    default: // the host may stop asking for it
+      if(state == PPP_OPENED)
+        sendLCPPacket(LCP_PROTO_REJ, ++lcpId, data + 2, len - 4);
       break;
   }
 }
@@ -367,46 +373,11 @@ void ZPPPMode::sendPacketToSerial(struct pbuf *p)
   sendPPPFrame(PPP_PROTOCOL_IP, tempBuf, total);
 }
 
-void ZPPPMode::injectPacketToNetwork(uint8_t *data, int len)
-{
-  if(len < 20)
-    return;
-
-  debugPrintf("PPP-TX IP packet: ver=%d proto=%d src=%d.%d.%d.%d dst=%d.%d.%d.%d len=%d\n",
-              (data[0] >> 4) & 0x0F,
-              data[9],
-              data[12], data[13], data[14], data[15],
-              data[16], data[17], data[18], data[19],
-              len);
-
-  if(wifi_netif == NULL || original_wifi_output == NULL)
-    return;
-
-  struct pbuf *p = pbuf_alloc(PBUF_IP, len, PBUF_RAM);
-  if(p == NULL)
-    return;
-
-  memcpy(p->payload, data, len);
-
-  ip4_addr_t dest;
-  IP4_ADDR(&dest, data[16], data[17], data[18], data[19]);
-
-  err_t err = original_wifi_output(wifi_netif, p, &dest);
-
-  if(err != ERR_OK)
-    pbuf_free(p);
-}
-
 void ZPPPMode::switchBackToCommandMode()
 {
   debugPrintf("\r\nMode:Command\r\n");
 
-  if(wifi_netif != NULL && original_wifi_output != NULL)
-    wifi_netif->output = original_wifi_output;
-  if(wifi_netif != NULL && original_wifi_input != NULL)
-    wifi_netif->input = original_wifi_input;
-
-  netif_remove(&ppp_netif);
+  hostNet.stop();
   currMode = &commandMode;
 
   if(this->buf != 0)
@@ -439,55 +410,8 @@ void ZPPPMode::switchTo()
   while(HWSerial.available() > 0)
     HWSerial.read();
 
-  wifi_netif = netif_list;
-  while(wifi_netif != NULL)
-  {
-    if((wifi_netif->name[0] == 's' && wifi_netif->name[1] == 't')
-    || (wifi_netif->name[0] == 'e' && wifi_netif->name[1] == 'n'))
-      break;
-    wifi_netif = wifi_netif->next;
-  }
-
-  if(wifi_netif == NULL)
-    wifi_netif = netif_default;
-
-  if(wifi_netif != NULL)
-  {
-    debugPrintf("PPP: Using interface %c%c%d\n",
-                wifi_netif->name[0], wifi_netif->name[1], wifi_netif->num);
-
-    original_wifi_output = wifi_netif->output;
-    wifi_netif->output = ppp_wifi_output_hook;
-
-    original_wifi_input = wifi_netif->input;
-    wifi_netif->input = ppp_wifi_input_hook;
-  }
-
-  ip4_addr_t ipaddr, netmask, gw;
-  IPAddress wifiIP = WiFi.localIP();
-  IPAddress wifiGW = WiFi.gatewayIP();
-  IPAddress wifiMask = WiFi.subnetMask();
-
-  if(wifiIP[0] != 0)
-  {
-    IP4_ADDR(&ipaddr, wifiIP[0], wifiIP[1], wifiIP[2], wifiIP[3]);
-    IP4_ADDR(&gw, wifiGW[0], wifiGW[1], wifiGW[2], wifiGW[3]);
-    IP4_ADDR(&netmask, wifiMask[0], wifiMask[1], wifiMask[2], wifiMask[3]);
-  }
-  else
-  {
-    IP4_ADDR(&ipaddr, 192, 168, 1, 1);
-    IP4_ADDR(&netmask, 255, 255, 255, 0);
-    IP4_ADDR(&gw, 192, 168, 1, 1);
-  }
-
-  debugPrintf("PPP: Using WiFi IP: %s\n", ip4addr_ntoa(&ipaddr));
-  debugPrintf("PPP: Using WiFi Gateway: %s\n", ip4addr_ntoa(&gw));
-  debugPrintf("PPP: Using WiFi Netmask: %s\n", ip4addr_ntoa(&netmask));
-
-  netif_add(&ppp_netif, &ipaddr, &netmask, &gw, NULL, ppp_netif_init, ip_input);
-  netif_set_up(&ppp_netif);
-  netif_set_link_up(&ppp_netif);
+  if(!hostNet.start())
+    debugPrintf("PPP: no network interface\n");
 
   currMode = &pppMode;
   debugPrintf("PPP mode active\n\r");
@@ -513,11 +437,13 @@ void ZPPPMode::serialIncoming()
 
     if(c == PPP_FLAG)
     {
+      this->escaped = false; // an escape just before it gives the frame up
       if(this->curBufLen > 0)
       {
         processPPPFrame(this->buf, this->curBufLen);
+        if(currMode != this) // hung up: the rest is for command mode
+          return;
         this->curBufLen = 0;
-        this->escaped = false;
       }
     }
     else
@@ -565,6 +491,22 @@ void ZPPPMode::serialIncoming()
 
 void ZPPPMode::loop()
 {
+  if(hostNet.hungUp())
+  {
+    logPrintln("Hangup: DTR");
+    switchBackToCommandMode();
+    return;
+  }
+  // A packet at a time, when it fits: reading the serial port goes on between.
+  if(serialOutBufferBytesRemaining() > SER_WRITE_BUFSIZE / 2)
+  {
+    struct pbuf *p = hostNet.next();
+    if(p != NULL)
+    {
+      sendPacketToSerial(p);
+      pbuf_free(p);
+    }
+  }
   if(sserial.isSerialOut())
     serialOutDeque();
   logFileLoop();

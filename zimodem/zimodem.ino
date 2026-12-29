@@ -342,6 +342,10 @@ class ZMode
 #  include "proto_kermit.h"
 #  include "zbrowser.h"
 #endif
+#if INCLUDE_SLIP || INCLUDE_PPP
+static ZSerial sserial;
+#  include "zhostnet.h"
+#endif
 #if INCLUDE_SLIP
 #  include "zslipmode.h"
 #endif

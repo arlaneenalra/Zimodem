@@ -189,3 +189,16 @@ WiFi in the Frankless build (stock Zimodem is unchanged):
   every 30 s after the last attempt ended (stock: 60 s doubling to 30
   minutes). An attempt blocks the modem while it runs, so AT commands
   typed meanwhile wait.
+
+## SLIP and PPP
+
+The computer on the serial port shares the modem's address (`zhostnet`, used by
+`zslipmode` and `zpppmode`). Packets for it are queued by lwIP's callback and
+sent from `loop()`: the callback must not yield, which on the ESP8266 is a
+panic. How they are caught differs: the ESP32 calls `netif->input`, which is
+replaced; the ESP8266's driver (core 2.7.4) calls `ethernet_input()` directly,
+so raw pcbs take them there. DHCP answers stay the modem's.
+
+`scripts/test-host.sh` runs these modes' code on the build machine (g++) against
+a small fake of the core and lwIP; `build/host/host_modes-ESP8266 PORT` is a modem
+on a TCP port for an emulator.

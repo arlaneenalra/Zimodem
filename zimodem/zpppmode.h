@@ -18,8 +18,9 @@
 #define LCP_TERM_REQ    5
 #define LCP_TERM_ACK    6
 #define LCP_CODE_REJ    7
-#define LCP_ECHO_REQ    8
-#define LCP_ECHO_REPLY  9
+#define LCP_PROTO_REJ   8
+#define LCP_ECHO_REQ    9
+#define LCP_ECHO_REPLY  10
 
 enum PPPState
 {
@@ -44,11 +45,10 @@ private:
   bool lcpOpened = false;
   bool ipcpOpened = false;
 
-  struct netif ppp_netif;
-  struct netif *wifi_netif = NULL;
-
+  void sendControlPacket(uint16_t protocol, uint8_t code, uint8_t id, uint8_t *data, int len);
   void sendLCPPacket(uint8_t code, uint8_t id, uint8_t *data, int len);
   void sendIPCPPacket(uint8_t code, uint8_t id, uint8_t *data, int len);
+  uint8_t answerOptions(uint16_t protocol, uint8_t *data, int len, uint8_t *answer, int *answerLen);
   void sendPPPFrame(uint16_t protocol, uint8_t *data, int len);
   void handleLCP(uint8_t *data, int len);
   void handleIPCP(uint8_t *data, int len);
@@ -57,15 +57,11 @@ private:
   uint16_t calculateFCS(uint8_t *data, int len);
 
 public:
-  netif_output_fn original_wifi_output = NULL;
-  netif_input_fn original_wifi_input = NULL;
-
   void switchTo();
   void switchBackToCommandMode();
   void serialIncoming();
   void loop();
   void sendPacketToSerial(struct pbuf *p);
-  void injectPacketToNetwork(uint8_t *data, int len);
 };
 
 #endif
