@@ -203,6 +203,22 @@ passes LLAP frames between SLIP frames on the serial port and LToUDP packets,
 four bytes of sender ID (from the MAC address) before each. Frames of its own ID
 that come back are dropped. LLAP's RTS and CTS are the computer's to handle: they
 have no place on a network.
+Packets go into a queue of the mode's own as they come (8 KB, on the ESP32 16):
+the stacks keep few, and AppleTalk answers in bursts of eight. A relay on the
+wired side can send them to UDP port 1955 of the modem alone, as over WiFi
+multicasts are slow, unacknowledged and wait for a beacon while any station
+sleeps; while it is heard (a packet at least every 5 s, of the ID alone if
+there is no frame) the multicasts are dropped. dvi-feather-terminal's
+`tools/ltoudp.py relay` is one.
+
+## Fast lines
+
+`ATB` takes rates up to 4500000. The ESP8266 divides 80 MHz by a whole number:
+1, 2, 2.5 and 4 Mbaud are exact, 921600, 1.5 and 3 Mbaud within 1.3%. With
+RTS/CTS on the UART's own pins, a full receive buffer holds the host: the core's
+interrupt emptied the FIFO whatever the buffer had, and lost the oldest bytes.
+That part replaces the core's handler, and only with core 2.7.4, whose
+structures it has.
 
 ## Tests on the build machine
 

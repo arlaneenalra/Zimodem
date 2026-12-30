@@ -48,6 +48,8 @@ static bool hwFlowRx = false; // the UART drives RTS from its RX FIFO (ESP8266, 
 
 static void serialDirectWrite(uint8_t c);
 static void serialHwFlowApply();
+static void serialNearestRate(int baud);
+static void serialRxResume();
 static void serialOutDeque();
 static int serialOutBufferBytesRemaining();
 static void clearSerialOutBuffer();

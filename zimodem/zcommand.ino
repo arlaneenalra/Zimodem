@@ -1122,7 +1122,7 @@ ZResult ZCommand::doBaudCommand(int vval, uint8_t *vbuf, int vlen)
   hwSerialFlush();
   if(baudChk != baudRate)
   {
-    if((baudChk<128)||(baudChk>921600))
+    if((baudChk<128)||(baudChk>MAX_BAUD_RATE))
       return ZERROR;
     baudRate = baudChk;
     changeBaudRate(baudRate);

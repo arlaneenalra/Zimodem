@@ -32,6 +32,22 @@ bool ZLocalTalkMode::switchTo()
   if(!udp.beginMulticast(WiFi.localIP(), group, LTOUDP_PORT))
 #endif
     return false;
+  relay.begin(LT_RELAY_PORT); // without it: the multicasts only
+#ifdef ZIMODEM_ESP32
+  queueSize = 16384;
+#else
+  queueSize = 8192;
+#endif
+  while(((queue = (uint8_t *)malloc(queueSize)) == NULL) && (queueSize > 2048))
+    queueSize /= 2;
+  if(queue == NULL)
+  {
+    udp.stop();
+    relay.stop();
+    return false;
+  }
+  queueIn = queueUsed = 0;
+  relayed = false;
   uint8_t mac[6];
   WiFi.macAddress(mac);
   memcpy(id, mac + 2, 4);
@@ -53,6 +69,9 @@ void ZLocalTalkMode::switchBackToCommandMode()
 {
   debugPrintf("\r\nMode:Command\r\n");
   udp.stop();
+  relay.stop();
+  free(queue);
+  queue = NULL;
   currMode = &commandMode;
 }
 
@@ -115,6 +134,47 @@ void ZLocalTalkMode::put(uint8_t c)
   sserial.printb(c);
 }
 
+void ZLocalTalkMode::queueByte(uint8_t c)
+{
+  queue[queueIn] = c;
+  queueIn = (queueIn + 1) % queueSize;
+  queueUsed++;
+}
+
+uint8_t ZLocalTalkMode::unqueueByte()
+{
+  uint8_t c = queue[(queueIn + queueSize - queueUsed) % queueSize];
+  queueUsed--;
+  return c;
+}
+
+// All that has come, while the queue has room for the longest; the rest waits
+// in the stack.
+void ZLocalTalkMode::receive(WiFiUDP &from, bool isRelay)
+{
+  static uint8_t in[4 + LLAP_MAX]; // not on the ESP8266's 4 KB stack
+  for(int packets = 0; (packets < 16) && (queueSize - queueUsed >= LLAP_MAX + 2); packets++)
+  {
+    int n = from.parsePacket();
+    if(n <= 0)
+      return;
+    bool fits = (n <= (int)sizeof(in)) && (from.read(in, n) == n);
+    while(!fits && (from.available() > 0))
+      from.read(); // the ESP32's gives no other packet before this one is read
+    if(isRelay && fits && (n >= 4))
+    {
+      relayed = true;
+      relayHeard = millis();
+    }
+    if(!fits || (n < 4 + 3) || (relayed && !isRelay) || (memcmp(in, id, 4) == 0))
+      continue;
+    queueByte((n - 4) >> 8);
+    queueByte(n - 4);
+    for(int i = 4; i < n; i++)
+      queueByte(in[i]);
+  }
+}
+
 void ZLocalTalkMode::loop()
 {
   if(hostNet.hungUp())
@@ -123,22 +183,20 @@ void ZLocalTalkMode::loop()
     switchBackToCommandMode();
     return;
   }
-  // A packet at a time, when it fits however many of its bytes take two: reading
+  receive(relay, true);
+  if(relayed && (millis() - relayHeard > LT_RELAY_MS))
+    relayed = false;
+  receive(udp, false);
+  // Whole frames, when they fit however many of their bytes take two: reading
   // the serial port goes on between.
-  if(serialOutBufferBytesRemaining() > 2 * LLAP_MAX + 2)
+  while((queueUsed > 0) && (serialOutBufferBytesRemaining() > 2 * LLAP_MAX + 2))
   {
-    static uint8_t in[4 + LLAP_MAX]; // not on the ESP8266's 4 KB stack
-    int n = udp.parsePacket();
-    bool fits = (n >= 4 + 3) && (n <= (int)sizeof(in)) && (udp.read(in, n) == n);
-    while((n > 0) && !fits && (udp.available() > 0))
-      udp.read(); // the ESP32's gives no other packet before this one is read
-    if(fits && (memcmp(in, id, 4) != 0))
-    {
-      sserial.printb(LT_END);
-      for(int i = 4; i < n; i++)
-        put(in[i]);
-      sserial.printb(LT_END);
-    }
+    int n = unqueueByte() << 8;
+    n |= unqueueByte();
+    sserial.printb(LT_END);
+    while(n-- > 0)
+      put(unqueueByte());
+    sserial.printb(LT_END);
   }
   if(sserial.isSerialOut())
     serialOutDeque();

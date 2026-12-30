@@ -292,6 +292,7 @@ const char compile_date[] = __DATE__ " " __TIME__;
 
 #define MAX_PIN_NO 50
 #define INTERNAL_FLOW_CONTROL_DIV 380
+#define MAX_BAUD_RATE 4500000 // ATB's: more than either chip's UART is specified for
 #define DEFAULT_RECONNECT_DELAY 60000
 #define MAX_RECONNECT_DELAY 1800000
 #if INCLUDE_FRANKLESS && !defined(ZIMODEM_ESP32)
@@ -600,6 +601,7 @@ static void changeBaudRate(int baudRate)
   HWSerial.updateBaudRate(baudRate);
 #else
   HWSerial.begin(baudRate, serialConfig);  //Change baud rate
+  serialNearestRate(baudRate);
   serialHwFlowApply(); // begin() cleared the UART's flow control bits
 #endif
 #if SUPPORT_LED_PINS
@@ -620,6 +622,7 @@ static void changeSerialConfig(SerialConfig conf)
 # else
     HWSerial.begin(baudRate, conf);  //Change baud rate
 # endif
+  serialNearestRate(baudRate);
   serialHwFlowApply(); // begin() cleared the UART's flow control bits
   debugPrintf("Config changed.\r\n");
 }
@@ -784,13 +787,22 @@ void setup()
     SPIFFS.begin();
     debugPrintf("SPIFFS Formatted.\r\n");
   }
+#ifdef ZIMODEM_ESP32
+  HWSerial.setRxBufferSize(RX_BUFFER_SIZE); // refused once it has begun: it stayed 256 bytes
+#endif
 # ifdef DEFAULT_PIN_RXD
     debugPrintf("Using BPS %d, RXD %d, TXD %d\r\n",DEFAULT_BAUD_RATE,DEFAULT_PIN_RXD, DEFAULT_PIN_TXD);
     HWSerial.begin(DEFAULT_BAUD_RATE, DEFAULT_SERIAL_CONFIG, DEFAULT_PIN_RXD, DEFAULT_PIN_TXD);
 # else
     HWSerial.begin(DEFAULT_BAUD_RATE, DEFAULT_SERIAL_CONFIG);  //Start Serial
 # endif
+#ifdef ZIMODEM_ESP32
+  // The interrupt well before RTS goes inactive (CUTOFF, serout.ino): at the
+  // core's 120 of 128 bytes each burst held the host until the timeout.
+  HWSerial.setRxFIFOFull(64);
+#else
   HWSerial.setRxBufferSize(RX_BUFFER_SIZE);
+#endif
   commandMode.loadConfig();
   PhoneBookEntry::loadPhonebook();
   dcdStatus = dcdInactive;
@@ -900,6 +912,7 @@ void loop()
 {
   checkFactoryReset();
   checkReconnect();
+  serialRxResume();
   if(HWSerial.available())
   {
     currMode->serialIncoming();

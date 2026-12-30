@@ -104,6 +104,8 @@ static struct
 static bool in_callback;
 static void yield() { if(in_callback) { puts("yield in the stack's callback: a panic"); abort(); } }
 static void delay(int) {}
+static unsigned long now_ms;
+static unsigned long millis() { return now_ms; }
 static struct
 {
   std::deque<uint8_t> in;
@@ -150,12 +152,14 @@ template<typename... T> static void debugPrintf(const char *, T...) {}
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
-static std::deque<bytes> udp_in, udp_out;
+static std::deque<bytes> udp_in, udp_out, relay_in;
 static int udp_socket = -1;
 static bool udp_joined;
 struct WiFiUDP
 {
   bytes out, in;
+  bool relay = false;
+  uint8_t begin(uint16_t port) { relay = port == 1955; return relay; }
   uint8_t beginMulticast(IPAddress g, uint16_t port)
   {
     udp_joined = g[0] == 239 && g[1] == 192 && g[2] == 76 && g[3] == 84 && port == 1954;
@@ -179,6 +183,13 @@ struct WiFiUDP
 #ifdef ZIMODEM_ESP32
     if(!in.empty()) return 0; // as the core's: the last one is not read
 #endif
+    if(relay)
+    {
+      if(relay_in.empty()) return 0;
+      in = relay_in.front();
+      relay_in.pop_front();
+      return in.size();
+    }
     if(udp_socket >= 0)
     {
       uint8_t b[1460];
@@ -193,7 +204,7 @@ struct WiFiUDP
   int available() { return in.size(); }
   int read() { int c = in[0]; in.erase(in.begin()); return c; }
   int read(uint8_t *d, size_t n) { memcpy(d, in.data(), n); in.erase(in.begin(), in.begin() + n); return n; }
-  void stop() { udp_joined = false; in.clear(); }
+  void stop() { if(!relay) udp_joined = false; in.clear(); }
 };
 
 #define INCLUDE_SLIP true
@@ -507,6 +518,36 @@ static void test_localtalk()
   room = SER_WRITE_BUFSIZE - 1;
   localTalkMode.loop();
   CHECK(sent.size() == 2 + 2 * 603);
+  sent.clear();
+  // A burst, the serial port busy: all of it is taken from the stack at once.
+  room = 0;
+  for(uint8_t i = 0; i < 8; i++)
+  {
+    bytes p(4 + 600, i);
+    udp_in.push_back(p);
+  }
+  localTalkMode.loop();
+  CHECK(udp_in.empty() && sent.empty());
+  room = SER_WRITE_BUFSIZE - 1;
+  localTalkMode.loop();
+  CHECK(sent.size() == 8 * 602 && sent[1] == 0 && sent[602 * 7 + 1] == 7);
+  sent.clear();
+  // A relay: its packets, not the multicasts, until it falls silent; its word
+  // that it is there is no frame.
+  relay_in.push_back({0, 0, 0, 0});
+  udp_in.push_back({0, 0, 0, 9, 5, 5, 0x82});
+  localTalkMode.loop();
+  CHECK(sent.empty() && udp_in.empty() && relay_in.empty());
+  relay_in.push_back({0, 0, 0, 9, 5, 5, 0x82});
+  relay_in.push_back({0xc0, 0xff, 0xee, 1, 5, 5, 0x82});
+  localTalkMode.loop();
+  CHECK((sent == bytes{0xc0, 5, 5, 0x82, 0xc0}));
+  sent.clear();
+  now_ms += 5001;
+  udp_in.push_back({0, 0, 0, 9, 6, 5, 0x82});
+  localTalkMode.loop();
+  CHECK((sent == bytes{0xc0, 6, 5, 0x82, 0xc0}));
+  sent.clear();
   // Its way out, and DTR's.
   host({0xc0, 0, 0xc0});
   CHECK(currMode == &commandMode && !udp_joined);

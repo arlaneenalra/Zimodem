@@ -31,6 +31,17 @@ static void hwSerialFlush()
 #endif
 }
 
+/* The ESP8266's UART divides 80 MHz by a whole number, and the core rounds that
+ * down: 3000000 came out 2.6% fast. The nearest is within 1.3% of every rate up
+ * to 4500000. */
+static void serialNearestRate(int baud)
+{
+#ifdef ZIMODEM_ESP8266
+  if(baud > 0)
+    USD(0) = (ESP8266_CLOCK + baud / 2) / baud;
+#endif
+}
+
 /* ESP8266 hardware flow control. UART0's own CTS and RTS are only on
  * GPIO13 (U0CTS) and GPIO15 (U0RTS), pin function 4, so it is used when the
  * pins are set there (S49=13, S51=15) with RTS/CTS flow control; any other
@@ -44,6 +55,79 @@ static void hwSerialFlush()
 # define HW_FLOW_PIN_RTS 15
 # define HW_FLOW_RX_THRESHOLD 100 // of the 128-byte RX FIFO; the core's ISR empties it at 16
 #endif
+
+/* The core's ISR empties the RX FIFO whether its buffer has room or not, writing
+ * over the oldest bytes, so the UART's RTS never held the host while the sketch
+ * was busy sending: a fast line lost data. This one goes before it: with the
+ * buffer nearly full it leaves the FIFO alone, which fills, and the UART's RTS
+ * goes inactive; serialRxResume() (loop) turns it on again. It needs the core's
+ * own structures (cores/esp8266/uart.cpp), so only with the version they are
+ * from; others keep the core's ISR. */
+#if defined(ZIMODEM_ESP8266) && defined(ARDUINO_ESP8266_RELEASE_2_7_4)
+# define HW_FLOW_RX_HOLD 1
+# define HW_FLOW_RX_ROOM 160 // more than the FIFO holds
+struct CoreRxBuffer
+{
+  size_t size;
+  size_t rpos;
+  size_t wpos;
+  uint8_t *buffer;
+};
+struct CoreUart
+{
+  int uart_nr;
+  int baud_rate;
+  bool rx_enabled;
+  bool tx_enabled;
+  bool rx_overrun;
+  bool rx_error;
+  uint8_t rx_pin;
+  uint8_t tx_pin;
+  CoreRxBuffer *rx_buffer;
+};
+struct SerialUart : public HardwareSerial // to its protected member
+{
+  static CoreUart *of(HardwareSerial &s) { return (CoreUart *)(s.*(&SerialUart::_uart)); }
+};
+extern "C" void uart_isr(void *arg);
+static volatile bool rxHeld = false;
+
+static inline size_t ICACHE_RAM_ATTR rxBufferRoom(const CoreRxBuffer *b)
+{
+  size_t r = b->rpos, w = b->wpos;
+  return (w >= r) ? b->size - (w - r) : r - w;
+}
+
+static void ICACHE_RAM_ATTR serialRxIsr(void *arg)
+{
+  uint32_t status = USIS(0);
+  if((status & (1 << UIFF)) && (rxBufferRoom(((CoreUart *)arg)->rx_buffer) < HW_FLOW_RX_ROOM))
+  {
+    USIE(0) &= ~(1 << UIFF);
+    USIC(0) = status;
+    rxHeld = true;
+    return;
+  }
+  uart_isr(arg);
+}
+#endif
+
+static void serialRxResume()
+{
+#if HW_FLOW_RX_HOLD
+  if(rxHeld)
+  {
+    CoreUart *u = SerialUart::of(HWSerial);
+    if((u != NULL) && (rxBufferRoom(u->rx_buffer) >= u->rx_buffer->size / 2))
+    {
+      ETS_UART_INTR_DISABLE();
+      rxHeld = false;
+      USIE(0) |= (1 << UIFF); // at once, if the FIFO has enough
+      ETS_UART_INTR_ENABLE();
+    }
+  }
+#endif
+}
 
 static void serialHwFlowApply()
 {
@@ -107,12 +191,50 @@ static void serialHwFlowApply()
   }
   hwFlowTx = tx;
   hwFlowRx = rx;
+# if HW_FLOW_RX_HOLD
+  CoreUart *u = SerialUart::of(HWSerial);
+  if((u != NULL) && u->rx_enabled)
+  {
+    ETS_UART_INTR_DISABLE();
+    ETS_UART_INTR_ATTACH(rx ? serialRxIsr : uart_isr, (void *)u);
+    rxHeld = false;
+    USIE(0) |= (1 << UIFF);
+    ETS_UART_INTR_ENABLE();
+  }
+# endif
 #endif
 }
+
+#ifdef ZIMODEM_ESP32
+/* Into the TX FIFO, as many as fit now. Not HWSerial.write(): without a TX
+ * buffer the driver waits there for the FIFO to run (nearly) empty, at each
+ * call, so a byte a call was slow and nothing else ran meanwhile. */
+static int serialFifoWrite(const uint8_t *p, int n)
+{
+  n = uart_tx_chars((uart_port_t)MAIN_UART_NUM, (const char *)p, n);
+  for(int i = 0; logFileOpen && (i < n); i++)
+    logSerialOut(p[i]);
+  return (n > 0) ? n : 0;
+}
+#endif
 
 static void serialOutDeque()
 {
 #ifdef ZIMODEM_ESP32
+  if(serialDelayMs <= 0)
+  {
+    while(TBUFhead != TBUFtail)
+    {
+      int n = dequeSize - (SER_BUFSIZE - (int)HWSerial.availableForWrite());
+      int run = ((TBUFtail > TBUFhead) ? TBUFtail : SER_WRITE_BUFSIZE) - TBUFhead;
+      if(n > run)
+        n = run;
+      if((n <= 0) || ((n = serialFifoWrite(&TBUF[TBUFhead], n)) == 0))
+        break;
+      TBUFhead = (TBUFhead + n) % SER_WRITE_BUFSIZE;
+    }
+    return;
+  }
   while((TBUFhead != TBUFtail)
   &&((SER_BUFSIZE - HWSerial.availableForWrite())<dequeSize))
 #else
@@ -333,7 +455,11 @@ void ZSerial::enqueByte(uint8_t c)
     {
     case FCT_DISABLED:
     case FCT_INVALID:
-#ifndef ZIMODEM_ESP32
+#ifdef ZIMODEM_ESP32
+      if((serialDelayMs <= 0) && (serialFifoWrite(&c, 1) == 1))
+        return;
+      if(serialDelayMs > 0)
+#else
       if((HWSerial.availableForWrite() > 0)
       &&(HWSerial.available() == 0))
 #endif
@@ -344,7 +470,9 @@ void ZSerial::enqueByte(uint8_t c)
       break;
     case FCT_RTSCTS:
 #ifdef ZIMODEM_ESP32
-      if(isSerialOut())
+      if((serialDelayMs <= 0) && isSerialOut() && (serialFifoWrite(&c, 1) == 1))
+        return;
+      if((serialDelayMs > 0) && isSerialOut())
 #else
       if(hwFlowTx ? (HWSerial.availableForWrite() > 1) // the UART watches CTS; 127 is full (serialOutDeque)
       : ((HWSerial.availableForWrite() >= SER_BUFSIZE) // necessary for esp8266 flow control
