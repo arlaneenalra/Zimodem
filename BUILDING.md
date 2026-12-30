@@ -19,9 +19,6 @@ GPIO4/5 (RTS/CTS) and GPIO9-16 on modules with at least 4 MB of flash.
 
 ### The XH-C3F (ESP32-C3)
 
-**Not yet tested on hardware** (2026-11-23): it builds, but no XH-C3F has
-run it yet.
-
 `MODULE=xhc3f` builds for the Sparkleiot XH-C3F, an ESP32-C3 module in the
 ESP-12F's footprint (the frankless-wifi carrier takes either). It needs the
 ESP32 core 2.0.17 (the README's), about 1.5-2 GB with its compilers:
