@@ -44,6 +44,8 @@ AT+SLIP: Puts the modem into SLIP mode (or ATDT5517545).  The computer uses the 
 
 AT+PPP: Puts the modem into PPP mode (or ATDT5517546).  The computer is given the modem's own ip address.  To exit, have the computer end the PPP link, reset the modem, or drop DTR after ATS63=2.
 
+AT+LOCALTALK: Carries LocalTalk (AppleTalk) for the computer over WiFi, as LToUDP: UDP multicasts to 239.192.76.84 port 1954, which emulators and routers such as TashRouter speak.  On the serial port each LLAP frame (without its check bytes) is a SLIP frame.  ERROR without a WiFi network.  To exit, send a frame of one 0 byte, reset the modem, or drop DTR after ATS63=2.
+
 Telnet Dialing: If you want to connect to a remote telnet server, eg coffeemud.net, port 23, you'll want to enter AT&S62=1DT"coffeemud.net:23".  Don't forget to set your terminal program to the proper translation mode (ANSI, ASCII, or whatever). 
 
 Normal Dialing: If you are using a Commodore Graphics terminal program and want to connect to a Commodore BBS, or a standard ASCII terminal program for a non-Commodore BBS, you'll want to enter e.g. ATD"cottonwoodbbs.dyndns.org:6502".  The "T" in "ATDT" is optional if register 62 is 0 (default).

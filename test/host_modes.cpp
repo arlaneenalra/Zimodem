@@ -1,10 +1,12 @@
-// The PPP and SLIP modes (zhostnet, zpppmode, zslipmode) on the build machine,
+// The PPP, SLIP and LocalTalk modes (zhostnet, zpppmode, zslipmode, zlocaltalkmode) on the build machine,
 // against a small fake of the Arduino core and lwIP: scripts/test-host.sh.
 //
 //   host_modes          the checks
 //   host_modes PORT     a modem on a TCP port, for an emulated computer:
 //                       AT commands get OK, ATDT5517546 is PPP, ATDT5517545
-//                       SLIP; every ping sent through it is answered
+//                       SLIP; every ping sent through it is answered.
+//                       AT+LOCALTALK's packets are real ones, but only on
+//                       this machine (the loopback interface)
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -81,8 +83,23 @@ static void raw_remove(raw_pcb *r)
 }
 
 // ---- the Arduino core and the rest of Zimodem
-struct IPAddress { uint8_t b[4]; uint8_t operator[](int i) const { return b[i]; } };
-static struct { IPAddress ip; IPAddress localIP() { return ip; } } WiFi = {{{192, 168, 1, 50}}};
+struct IPAddress
+{
+  uint8_t b[4];
+  IPAddress(uint8_t x, uint8_t y, uint8_t z, uint8_t w) : b{x, y, z, w} {}
+  uint8_t operator[](int i) const { return b[i]; }
+};
+#define WL_CONNECTED 3
+static uint8_t own_mac[6] = {2, 0, 0xc0, 0xff, 0xee, 1};
+static struct
+{
+  IPAddress ip;
+  int state;
+  IPAddress localIP() { return ip; }
+  int status() { return state; }
+  void setSleep(bool) {}
+  void macAddress(uint8_t *mac) { memcpy(mac, own_mac, 6); }
+} WiFi = {IPAddress(192, 168, 1, 50), WL_CONNECTED};
 [[maybe_unused]] static struct { unsigned heap; unsigned getFreeHeap() { return heap; } } ESP = {20000};
 static bool in_callback;
 static void yield() { if(in_callback) { puts("yield in the stack's callback: a panic"); abort(); } }
@@ -126,17 +143,74 @@ static void logFileLoop() {}
 template<typename... T> static void logPrintf(const char *, T...) {}
 template<typename... T> static void debugPrintf(const char *, T...) {}
 
+// WiFiUDP on the multicast group: from and to the checks, or a socket's.
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+static std::deque<bytes> udp_in, udp_out;
+static int udp_socket = -1;
+static bool udp_joined;
+struct WiFiUDP
+{
+  bytes out, in;
+  uint8_t beginMulticast(IPAddress g, uint16_t port)
+  {
+    udp_joined = g[0] == 239 && g[1] == 192 && g[2] == 76 && g[3] == 84 && port == 1954;
+    return udp_joined;
+  }
+  uint8_t beginMulticast(IPAddress, IPAddress g, uint16_t port) { return beginMulticast(g, port); }
+  int beginMulticastPacket() { out.clear(); return 1; }
+  int beginPacketMulticast(IPAddress, uint16_t, IPAddress) { return beginMulticastPacket(); }
+  size_t write(const uint8_t *d, size_t n) { out.insert(out.end(), d, d + n); return n; }
+  int endPacket()
+  {
+    if(udp_socket < 0) { udp_out.push_back(out); return 1; }
+    sockaddr_in a = {};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(1954);
+    a.sin_addr.s_addr = inet_addr("239.192.76.84");
+    return sendto(udp_socket, out.data(), out.size(), 0, (sockaddr *)&a, sizeof a) >= 0;
+  }
+  int parsePacket()
+  {
+#ifdef ZIMODEM_ESP32
+    if(!in.empty()) return 0; // as the core's: the last one is not read
+#endif
+    if(udp_socket >= 0)
+    {
+      uint8_t b[1460];
+      ssize_t n = recv(udp_socket, b, sizeof b, MSG_DONTWAIT);
+      if(n > 0) udp_in.push_back(bytes(b, b + n));
+    }
+    if(udp_in.empty()) return 0;
+    in = udp_in.front();
+    udp_in.pop_front();
+    return in.size();
+  }
+  int available() { return in.size(); }
+  int read() { int c = in[0]; in.erase(in.begin()); return c; }
+  int read(uint8_t *d, size_t n) { memcpy(d, in.data(), n); in.erase(in.begin(), in.begin() + n); return n; }
+  void stop() { udp_joined = false; in.clear(); }
+};
+
 #define INCLUDE_SLIP true
 #define INCLUDE_PPP true
+#define INCLUDE_LOCALTALK true
 static ZSerial sserial;
 #include "../zimodem/zhostnet.h"
 #include "../zimodem/zslipmode.h"
 #include "../zimodem/zpppmode.h"
+#include "../zimodem/zlocaltalkmode.h"
 static ZSLIPMode slipMode;
 static ZPPPMode pppMode;
+static ZLocalTalkMode localTalkMode;
 #include "../zimodem/zhostnet.ino"
 #include "../zimodem/zslipmode.ino"
 #include "../zimodem/zpppmode.ino"
+#include "../zimodem/zlocaltalkmode.ino"
 
 // ---- the network
 static netif wifi;
@@ -399,14 +473,76 @@ static void test_slip()
   dtr = dtrActive;
 }
 
+static void test_localtalk()
+{
+  WiFi.state = 0;
+  CHECK(!localTalkMode.switchTo());
+  WiFi.state = WL_CONNECTED;
+  dtr = 0;
+  sent.clear();
+  CHECK(localTalkMode.switchTo());
+  CHECK(currMode == &localTalkMode && udp_joined);
+  // From the host: after our four bytes; too short, too long: not.
+  host({0xc0, 0xc0, 5, 5, 0x81, 0xc0, 9, 5, 1, 0xdb, 0xdc, 0xdb, 0xdd, 0xc0, 1, 2, 0xc0});
+  bytes big(604, 7);
+  host(big);
+  host({0xc0});
+  CHECK(udp_out.size() == 2);
+  CHECK((udp_out[0] == bytes{0xc0, 0xff, 0xee, 1, 5, 5, 0x81}));
+  CHECK((udp_out[1] == bytes{0xc0, 0xff, 0xee, 1, 9, 5, 1, 0xc0, 0xdb}));
+  // To the host: not our own, no odd sizes, and what follows them does come.
+  udp_in.push_back(udp_out[0]);
+  udp_in.push_back({1, 2, 3});
+  udp_in.push_back(bytes(700, 1));
+  udp_in.push_back({0, 0, 0, 9, 5, 5, 0x82, 0xc0, 0xdb});
+  for(int i = 0; i < 4; i++) localTalkMode.loop();
+  CHECK((sent == bytes{0xc0, 5, 5, 0x82, 0xdb, 0xdc, 0xdb, 0xdd, 0xc0}));
+  sent.clear();
+  bytes most(607, 0xc0);
+  most[0] = 1;
+  udp_in.push_back(most);
+  room = 1000;
+  localTalkMode.loop();
+  CHECK(sent.empty());
+  room = SER_WRITE_BUFSIZE - 1;
+  localTalkMode.loop();
+  CHECK(sent.size() == 2 + 2 * 603);
+  // Its way out, and DTR's.
+  host({0xc0, 0, 0xc0});
+  CHECK(currMode == &commandMode && !udp_joined);
+  CHECK(localTalkMode.switchTo());
+  dtr = 1;
+  localTalkMode.loop();
+  CHECK(currMode == &commandMode);
+  dtr = 0;
+  sent.clear();
+  udp_out.clear();
+}
+
 // ---- a modem on a port
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
+static void udp_open()
+{
+  int one = 1;
+  udp_socket = socket(AF_INET, SOCK_DGRAM, 0);
+  setsockopt(udp_socket, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  setsockopt(udp_socket, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+  sockaddr_in a = {};
+  a.sin_family = AF_INET;
+  a.sin_port = htons(1954);
+  a.sin_addr.s_addr = inet_addr("239.192.76.84");
+  in_addr lo = {htonl(INADDR_LOOPBACK)};
+  ip_mreq m = {a.sin_addr, lo};
+  if(bind(udp_socket, (sockaddr *)&a, sizeof a)
+  || setsockopt(udp_socket, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof m)
+  || setsockopt(udp_socket, IPPROTO_IP, IP_MULTICAST_IF, &lo, sizeof lo))
+    perror("LToUDP");
+}
+
 static int serve(int port)
 {
+  udp_open();
+  own_mac[4] = port >> 8;
+  own_mac[5] = port;
   int l = socket(AF_INET, SOCK_STREAM, 0), one = 1;
   setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
   sockaddr_in a = {};
@@ -415,11 +551,12 @@ static int serve(int port)
   a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   if(bind(l, (sockaddr *)&a, sizeof a) || listen(l, 1)) { perror("port"); return 1; }
   int c = accept(l, NULL, NULL);
+  setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one); // as a serial line
   std::string line;
   for(;;)
   {
     pollfd pf = {c, POLLIN, 0};
-    poll(&pf, 1, 5);
+    poll(&pf, 1, 1);
     uint8_t b[512];
     if(pf.revents)
     {
@@ -433,6 +570,7 @@ static int serve(int port)
         const char *answer = line.compare(0, 2, "AT") == 0 ? "\r\nOK\r\n" : "";
         if(line.find("5517546") != std::string::npos) { pppMode.switchTo(); answer = "\r\nCONNECT\r\n"; }
         if(line.find("5517545") != std::string::npos) { slipMode.switchTo(); answer = "\r\nCONNECT\r\n"; }
+        if(line.find("LOCALTALK") != std::string::npos && !localTalkMode.switchTo()) answer = "\r\nERROR\r\n";
         if(*answer) { printf("%s\n", line.c_str()); fflush(stdout); }
         sent.insert(sent.end(), answer, answer + strlen(answer));
         line.clear();
@@ -468,6 +606,7 @@ int main(int argc, char **argv)
   test_negotiation();
   test_packets();
   test_slip();
+  test_localtalk();
   printf("%s\n", failures ? "FAILED" : "ok");
   return failures != 0;
 }

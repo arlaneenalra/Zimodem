@@ -40,6 +40,7 @@ const char compile_date[] = __DATE__ " " __TIME__;
 #define INCLUDE_OTH_UPDATES true // comment out if you make incompatible firmware
 #define INCLUDE_SLIP true
 #define INCLUDE_PPP true
+#define INCLUDE_LOCALTALK true // needs SLIP or PPP (zhostnet)
 //#define SUPPORT_LED_PINS true // enable if you have the spare gpio pins and leds
 //#define INCLUDE_CMDRX16 true // enable this if you are David or Kevin
 #define INCLUDE_FRANKLESS true // ESP8266 on the Frankless's J8 (dvi-feather-terminal): 115200, RTS/CTS
@@ -352,6 +353,9 @@ static ZSerial sserial;
 #if INCLUDE_PPP
 #  include "zpppmode.h"
 #endif
+#if INCLUDE_LOCALTALK
+#  include "zlocaltalkmode.h"
+#endif
 #if INCLUDE_IRCC
 #  include "zircmode.h"
 #endif
@@ -391,6 +395,9 @@ static RealTimeClock zclock(0);
 #endif
 #if INCLUDE_PPP
    static ZPPPMode pppMode;
+#endif
+#if INCLUDE_LOCALTALK
+   static ZLocalTalkMode localTalkMode;
 #endif
 #if INCLUDE_IRCC
    static ZIRCMode ircMode;

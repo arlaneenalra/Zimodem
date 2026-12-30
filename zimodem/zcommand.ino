@@ -3145,6 +3145,11 @@ ZResult ZCommand::doSerialCommand()
             pppMode.switchTo();
         }
 #  endif
+#if INCLUDE_LOCALTALK
+        else
+        if((strstr((const char *)vbuf,"localtalk")==(char *)vbuf))
+            result = localTalkMode.switchTo() ? ZOK : ZERROR;
+#  endif
 #  if INCLUDE_PING
         else
         if((strstr((const char *)vbuf,"ping")==(char *)vbuf))
