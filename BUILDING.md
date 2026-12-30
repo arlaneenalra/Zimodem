@@ -196,6 +196,16 @@ panic. How they are caught differs: the ESP32 calls `netif->input`, which is
 replaced; the ESP8266's driver (core 2.7.4) calls `ethernet_input()` directly,
 so raw pcbs take them there. DHCP answers stay the modem's.
 
+## LocalTalk
+
+`zlocaltalkmode` (`INCLUDE_LOCALTALK`; it needs SLIP or PPP for `zhostnet`'s DTR)
+passes LLAP frames between SLIP frames on the serial port and LToUDP packets,
+four bytes of sender ID (from the MAC address) before each. Frames of its own ID
+that come back are dropped. LLAP's RTS and CTS are the computer's to handle: they
+have no place on a network.
+
+## Tests on the build machine
+
 `scripts/test-host.sh` runs these modes' code on the build machine (g++) against
 a small fake of the core and lwIP; `build/host/host_modes-ESP8266 PORT` is a modem
 on a TCP port for an emulator.

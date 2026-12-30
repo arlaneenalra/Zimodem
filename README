@@ -2,6 +2,14 @@ Zimodem 4.0 (C)2016-2026 Bo Zimmerman
 Please read the LICENSE file for license information
 Please read the NOTICE file for credits information
 
+This Fork:
+----------
+This is a fork of Bo Zimmerman's Zimodem (https://github.com/bozimmerman/Zimodem).  Its branch frankless-build is the modem firmware of dvi-feather-terminal (https://github.com/The-Next-Bug/dvi-feather-terminal), for the ESP-12F (ESP8266) and the XH-C3F (ESP32-C3).  What it adds that is described here:
+  - a command-line build with pinned tools, for both modules, and the changes that board needs (BUILDING.md)
+  - AT+PPP and AT+SLIP working on the ESP8266, and PPP giving the computer its address
+  - AT+LOCALTALK: AppleTalk for old Macintoshes, over WiFi
+  - tests of these modes that run on the build machine: scripts/test-host.sh
+
 Intro:
 ------
 This firmware code provides an api for communication between a serial terminal and the ESP8266 or ESP32.  It simulates the old-style Hayes "AT" commands, so that the ESP8266 appears to the terminal as if it were a Hayes modem.  These "AT" commands may then be issued to the ESP8266 in order to force it to connect to a wireless access point, and from there to make one or more manageable connections to the internet.  It also includes a streaming serial "telnet" mode, and server/port listener capabilities.
@@ -45,6 +53,8 @@ AT+SLIP: Puts the modem into SLIP mode (or ATDT5517545).  The computer uses the 
 AT+PPP: Puts the modem into PPP mode (or ATDT5517546).  The computer is given the modem's own ip address.  To exit, have the computer end the PPP link, reset the modem, or drop DTR after ATS63=2.
 
 AT+LOCALTALK: Carries LocalTalk (AppleTalk) for the computer over WiFi, as LToUDP: UDP multicasts to 239.192.76.84 port 1954, which emulators and routers such as TashRouter speak.  On the serial port each LLAP frame (without its check bytes) is a SLIP frame.  ERROR without a WiFi network.  To exit, send a frame of one 0 byte, reset the modem, or drop DTR after ATS63=2.
+
+Which one for a Macintosh:  For TCP/IP programs, use AT+PPP: with MacTCP and MacPPP, set MacPPP's phone number to 5517546, and MacTCP to obtain its address from the server.  For AppleTalk file sharing, use AT+LOCALTALK: the computer's side must send and take its LocalTalk frames as described above, which a real Macintosh's printer port does not do by itself, but dvi-feather-terminal's emulated one does.  EtherTalk servers, such as netatalk, need a router between, such as TashRouter (https://github.com/lampmerchant/tashrouter).  File sharing this way works, but is slow so far.
 
 Telnet Dialing: If you want to connect to a remote telnet server, eg coffeemud.net, port 23, you'll want to enter AT&S62=1DT"coffeemud.net:23".  Don't forget to set your terminal program to the proper translation mode (ANSI, ASCII, or whatever). 
 
