@@ -207,6 +207,42 @@ struct WiFiUDP
   void stop() { if(!relay) udp_joined = false; in.clear(); }
 };
 
+#ifdef ZIMODEM_ESP32
+// AsyncUDP: deliver() is its task.
+#include <functional>
+typedef int *SemaphoreHandle_t;
+#define portMAX_DELAY 0
+static int locked;
+static SemaphoreHandle_t xSemaphoreCreateMutex() { return &locked; }
+static void xSemaphoreTake(SemaphoreHandle_t, int) { if(locked++) { puts("locked twice"); abort(); } }
+static void xSemaphoreGive(SemaphoreHandle_t) { --locked; }
+struct AsyncUDPPacket { bytes b; uint8_t *data() { return b.data(); } size_t length() { return b.size(); } };
+struct AsyncUDP
+{
+  std::function<void(AsyncUDPPacket &)> handler;
+  WiFiUDP s;
+  void onPacket(std::function<void(AsyncUDPPacket &)> h) { handler = h; }
+  bool listenMulticast(IPAddress g, uint16_t port) { return s.beginMulticast(g, port); }
+  bool listen(uint16_t port) { return s.begin(port); }
+  void close() { s.stop(); }
+  size_t writeTo(const uint8_t *d, size_t n, IPAddress, uint16_t)
+  {
+    s.out.assign(d, d + n);
+    return s.endPacket() ? n : 0;
+  }
+  void deliver()
+  {
+    for(s.in.clear(); s.parsePacket() > 0; s.in.clear())
+    {
+      AsyncUDPPacket p = {s.in};
+      in_callback = true; // no serial port, no yield()
+      handler(p);
+      in_callback = false;
+    }
+  }
+};
+#endif
+
 #define INCLUDE_SLIP true
 #define INCLUDE_PPP true
 #define INCLUDE_LOCALTALK true
@@ -214,7 +250,9 @@ static ZSerial sserial;
 #include "../zimodem/zhostnet.h"
 #include "../zimodem/zslipmode.h"
 #include "../zimodem/zpppmode.h"
+#define private public // deliver()
 #include "../zimodem/zlocaltalkmode.h"
+#undef private
 static ZSLIPMode slipMode;
 static ZPPPMode pppMode;
 static ZLocalTalkMode localTalkMode;
@@ -484,6 +522,15 @@ static void test_slip()
   dtr = dtrActive;
 }
 
+static void deliver()
+{
+#ifdef ZIMODEM_ESP32
+  localTalkMode.relay.deliver();
+  localTalkMode.udp.deliver();
+#endif
+}
+static void localtalk_loop() { deliver(); localTalkMode.loop(); }
+
 static void test_localtalk()
 {
   WiFi.state = 0;
@@ -506,17 +553,17 @@ static void test_localtalk()
   udp_in.push_back({1, 2, 3});
   udp_in.push_back(bytes(700, 1));
   udp_in.push_back({0, 0, 0, 9, 5, 5, 0x82, 0xc0, 0xdb});
-  for(int i = 0; i < 4; i++) localTalkMode.loop();
+  for(int i = 0; i < 4; i++) localtalk_loop();
   CHECK((sent == bytes{0xc0, 5, 5, 0x82, 0xdb, 0xdc, 0xdb, 0xdd, 0xc0}));
   sent.clear();
   bytes most(607, 0xc0);
   most[0] = 1;
   udp_in.push_back(most);
   room = 1000;
-  localTalkMode.loop();
+  localtalk_loop();
   CHECK(sent.empty());
   room = SER_WRITE_BUFSIZE - 1;
-  localTalkMode.loop();
+  localtalk_loop();
   CHECK(sent.size() == 2 + 2 * 603);
   sent.clear();
   // A burst, the serial port busy: all of it is taken from the stack at once.
@@ -526,34 +573,56 @@ static void test_localtalk()
     bytes p(4 + 600, i);
     udp_in.push_back(p);
   }
+#ifdef ZIMODEM_ESP32
+  deliver(); // without a loop() between
+#else
   localTalkMode.loop();
+#endif
   CHECK(udp_in.empty() && sent.empty());
   room = SER_WRITE_BUFSIZE - 1;
-  localTalkMode.loop();
+  localtalk_loop();
   CHECK(sent.size() == 8 * 602 && sent[1] == 0 && sent[602 * 7 + 1] == 7);
   sent.clear();
   // A relay: its packets, not the multicasts, until it falls silent; its word
   // that it is there is no frame.
   relay_in.push_back({0, 0, 0, 0});
   udp_in.push_back({0, 0, 0, 9, 5, 5, 0x82});
-  localTalkMode.loop();
+  localtalk_loop();
   CHECK(sent.empty() && udp_in.empty() && relay_in.empty());
   relay_in.push_back({0, 0, 0, 9, 5, 5, 0x82});
   relay_in.push_back({0xc0, 0xff, 0xee, 1, 5, 5, 0x82});
-  localTalkMode.loop();
+  localtalk_loop();
   CHECK((sent == bytes{0xc0, 5, 5, 0x82, 0xc0}));
   sent.clear();
   now_ms += 5001;
-  udp_in.push_back({0, 0, 0, 9, 6, 5, 0x82});
   localTalkMode.loop();
+  udp_in.push_back({0, 0, 0, 9, 6, 5, 0x82});
+  localtalk_loop();
+  CHECK((sent == bytes{0xc0, 6, 5, 0x82, 0xc0}));
+  sent.clear();
+  // More than the queue holds: whole frames, and then again.
+  room = 0;
+  for(int i = 0; i < 40; i++) udp_in.push_back(bytes(4 + 600, 7));
+  localtalk_loop();
+  udp_in.clear();
+  room = SER_WRITE_BUFSIZE - 1;
+  localtalk_loop();
+  CHECK(sent.size() >= 8 * 602 && sent.size() % 602 == 0);
+  sent.clear();
+  udp_in.push_back({0, 0, 0, 9, 6, 5, 0x82});
+  localtalk_loop();
   CHECK((sent == bytes{0xc0, 6, 5, 0x82, 0xc0}));
   sent.clear();
   // Its way out, and DTR's.
   host({0xc0, 0, 0xc0});
+#ifdef ZIMODEM_ESP32
+  udp_in.push_back({0, 0, 0, 9, 6, 5, 0x82}); // the port is still heard
+  deliver();
+#endif
   CHECK(currMode == &commandMode && !udp_joined);
   CHECK(localTalkMode.switchTo());
   dtr = 1;
-  localTalkMode.loop();
+  localtalk_loop();
   CHECK(currMode == &commandMode);
   dtr = 0;
   sent.clear();
@@ -632,6 +701,7 @@ static int serve(int port)
       receive(p);
     }
     transmitted.clear();
+    if(currMode == &localTalkMode) deliver();
     if(currMode != &commandMode) currMode->loop();
     if(!sent.empty() && write(c, sent.data(), sent.size()) < 0) return 0;
     sent.clear();

@@ -25,14 +25,9 @@ bool ZLocalTalkMode::switchTo()
   if(WiFi.status() != WL_CONNECTED)
     return false;
   IPAddress group(239, 192, 76, 84);
-#ifdef ZIMODEM_ESP32
-  WiFi.setSleep(false); // asleep it gets multicasts late, or not at all
-  if(!udp.beginMulticast(group, LTOUDP_PORT))
-#else
-  if(!udp.beginMulticast(WiFi.localIP(), group, LTOUDP_PORT))
-#endif
-    return false;
-  relay.begin(LT_RELAY_PORT); // without it: the multicasts only
+  uint8_t mac[6];
+  WiFi.macAddress(mac);
+  memcpy(id, mac + 2, 4);
 #ifdef ZIMODEM_ESP32
   queueSize = 16384;
 #else
@@ -41,16 +36,29 @@ bool ZLocalTalkMode::switchTo()
   while(((queue = (uint8_t *)malloc(queueSize)) == NULL) && (queueSize > 2048))
     queueSize /= 2;
   if(queue == NULL)
+    return false;
+  queueIn = queueOut = 0;
+  relayed = false;
+#ifdef ZIMODEM_ESP32
+  WiFi.setSleep(false); // asleep it gets multicasts late, or not at all
+  if(lock == NULL)
+    lock = xSemaphoreCreateMutex();
+  udp.onPacket([this](AsyncUDPPacket &p) { received(p, false); });
+  relay.onPacket([this](AsyncUDPPacket &p) { received(p, true); });
+  bool joined = (lock != NULL) && udp.listenMulticast(group, LTOUDP_PORT);
+#else
+  bool joined = udp.beginMulticast(WiFi.localIP(), group, LTOUDP_PORT);
+#endif
+  if(!joined)
   {
-    udp.stop();
-    relay.stop();
+    close();
     return false;
   }
-  queueIn = queueUsed = 0;
-  relayed = false;
-  uint8_t mac[6];
-  WiFi.macAddress(mac);
-  memcpy(id, mac + 2, 4);
+#ifdef ZIMODEM_ESP32
+  relay.listen(LT_RELAY_PORT); // without it: the multicasts only
+#else
+  relay.begin(LT_RELAY_PORT);
+#endif
 
   sserial.setFlowControlType(FCT_DISABLED);
   if(commandMode.getFlowControlType()==FCT_RTSCTS)
@@ -65,27 +73,46 @@ bool ZLocalTalkMode::switchTo()
   return true;
 }
 
+void ZLocalTalkMode::close()
+{
+#ifdef ZIMODEM_ESP32
+  udp.close(); // it still hears the port: received() drops that
+  relay.close();
+  if(lock != NULL)
+    xSemaphoreTake(lock, portMAX_DELAY);
+#else
+  udp.stop();
+  relay.stop();
+#endif
+  free(queue);
+  queue = NULL;
+#ifdef ZIMODEM_ESP32
+  if(lock != NULL)
+    xSemaphoreGive(lock);
+#endif
+}
+
 void ZLocalTalkMode::switchBackToCommandMode()
 {
   debugPrintf("\r\nMode:Command\r\n");
-  udp.stop();
-  relay.stop();
-  free(queue);
-  queue = NULL;
+  close();
   currMode = &commandMode;
 }
 
 void ZLocalTalkMode::sendFrame()
 {
 #ifdef ZIMODEM_ESP32
-  if(!udp.beginMulticastPacket())
+  static uint8_t out[4 + LLAP_MAX];
+  memcpy(out, id, 4);
+  memcpy(out + 4, frame, len);
+  udp.writeTo(out, 4 + len, IPAddress(239, 192, 76, 84), LTOUDP_PORT);
 #else
   if(!udp.beginPacketMulticast(IPAddress(239, 192, 76, 84), LTOUDP_PORT, WiFi.localIP()))
-#endif
     return;
   udp.write(id, 4);
   udp.write(frame, len);
   udp.endPacket();
+#endif
 }
 
 void ZLocalTalkMode::serialIncoming()
@@ -134,46 +161,60 @@ void ZLocalTalkMode::put(uint8_t c)
   sserial.printb(c);
 }
 
-void ZLocalTalkMode::queueByte(uint8_t c)
-{
-  queue[queueIn] = c;
-  queueIn = (queueIn + 1) % queueSize;
-  queueUsed++;
-}
-
 uint8_t ZLocalTalkMode::unqueueByte()
 {
-  uint8_t c = queue[(queueIn + queueSize - queueUsed) % queueSize];
-  queueUsed--;
+  uint8_t c = queue[queueOut % queueSize];
+  queueOut = queueOut + 1;
   return c;
 }
 
+// A packet into the queue, whole or not at all. On the ESP32 in AsyncUDP's
+// task: nothing of the serial port's here.
+void ZLocalTalkMode::packet(const uint8_t *in, int n, bool isRelay)
+{
+  if(isRelay && (n >= 4) && (n <= 4 + LLAP_MAX))
+  {
+    relayHeard = millis();
+    relayed = true;
+  }
+  if((n < 4 + 3) || (n > 4 + LLAP_MAX) || (relayed && !isRelay) || (memcmp(in, id, 4) == 0))
+    return;
+  n -= 4;
+  unsigned at = queueIn;
+  if(queueSize - (at - queueOut) < (unsigned)n + 2)
+    return;
+  queue[at++ % queueSize] = n >> 8;
+  queue[at++ % queueSize] = n;
+  for(int i = 0; i < n; i++)
+    queue[at++ % queueSize] = in[4 + i];
+  __sync_synchronize(); // there before loop() counts it, on the other core too
+  queueIn = at;
+}
+
+#ifdef ZIMODEM_ESP32
+void ZLocalTalkMode::received(AsyncUDPPacket &p, bool isRelay)
+{
+  xSemaphoreTake(lock, portMAX_DELAY);
+  if(queue != NULL)
+    packet(p.data(), p.length(), isRelay);
+  xSemaphoreGive(lock);
+}
+#else
 // All that has come, while the queue has room for the longest; the rest waits
 // in the stack.
 void ZLocalTalkMode::receive(WiFiUDP &from, bool isRelay)
 {
   static uint8_t in[4 + LLAP_MAX]; // not on the ESP8266's 4 KB stack
-  for(int packets = 0; (packets < 16) && (queueSize - queueUsed >= LLAP_MAX + 2); packets++)
+  for(int packets = 0; (packets < 16) && (queueSize - (queueIn - queueOut) >= LLAP_MAX + 2); packets++)
   {
     int n = from.parsePacket();
     if(n <= 0)
       return;
-    bool fits = (n <= (int)sizeof(in)) && (from.read(in, n) == n);
-    while(!fits && (from.available() > 0))
-      from.read(); // the ESP32's gives no other packet before this one is read
-    if(isRelay && fits && (n >= 4))
-    {
-      relayed = true;
-      relayHeard = millis();
-    }
-    if(!fits || (n < 4 + 3) || (relayed && !isRelay) || (memcmp(in, id, 4) == 0))
-      continue;
-    queueByte((n - 4) >> 8);
-    queueByte(n - 4);
-    for(int i = 4; i < n; i++)
-      queueByte(in[i]);
+    if((n <= (int)sizeof(in)) && (from.read(in, n) == n))
+      packet(in, n, isRelay);
   }
 }
+#endif
 
 void ZLocalTalkMode::loop()
 {
@@ -183,13 +224,18 @@ void ZLocalTalkMode::loop()
     switchBackToCommandMode();
     return;
   }
+#ifndef ZIMODEM_ESP32
   receive(relay, true);
-  if(relayed && (millis() - relayHeard > LT_RELAY_MS))
+#endif
+  unsigned long heard = relayHeard; // before millis(): the task may set it between
+  if(relayed && (millis() - heard > LT_RELAY_MS))
     relayed = false;
+#ifndef ZIMODEM_ESP32
   receive(udp, false);
+#endif
   // Whole frames, when they fit however many of their bytes take two: reading
   // the serial port goes on between.
-  while((queueUsed > 0) && (serialOutBufferBytesRemaining() > 2 * LLAP_MAX + 2))
+  while((queueIn != queueOut) && (serialOutBufferBytesRemaining() > 2 * LLAP_MAX + 2))
   {
     int n = unqueueByte() << 8;
     n |= unqueueByte();

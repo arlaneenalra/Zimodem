@@ -14,7 +14,11 @@
    See the License for the specific language governing permissions and
    limitations under the License.
 */
-#include <WiFiUdp.h>
+#ifdef ZIMODEM_ESP32
+# include <AsyncUDP.h>
+#else
+# include <WiFiUdp.h>
+#endif
 
 #define LTOUDP_PORT 1954
 #define LLAP_MAX 603 // a frame, without its check bytes
@@ -26,9 +30,10 @@
  * frame a UDP packet to the multicast group 239.192.76.84, after four bytes that
  * tell its sender, as emulators and routers to EtherTalk have it.  On the serial
  * port the frames are SLIP's: LLAP's three bytes (to, from, type) and the data.
- * What comes from the network is read at once into a queue of our own, as the
- * stacks keep few packets (the ESP32's six) and AppleTalk answers in bursts of
- * eight.
+ * What comes from the network goes at once into a queue of our own.  AppleTalk
+ * answers in bursts of eight, which WiFi delivers together, and the ESP32's
+ * sockets (WiFiUDP) keep six packets: the stack's task goes before ours, so the
+ * rest was lost however soon loop() looked.  AsyncUDP has no such limit.
  * Multicasts are slow and unacknowledged over WiFi, and wait for a beacon while
  * any station of the network sleeps.  A relay on the wired side may send all of
  * the group's packets to LT_RELAY_PORT here instead: while it is heard, the
@@ -38,24 +43,35 @@
 class ZLocalTalkMode: public ZMode
 {
 private:
+#ifdef ZIMODEM_ESP32
+  AsyncUDP udp;
+  AsyncUDP relay;
+  SemaphoreHandle_t lock = NULL; // the queue is there, while its writer (AsyncUDP's task) has it
+#else
   WiFiUDP udp;
   WiFiUDP relay;
+#endif
   uint8_t *queue = NULL; // frames for the host, each after its length (2 bytes)
-  int queueSize = 0;
-  int queueIn = 0;
-  int queueUsed = 0;
-  bool relayed = false;
-  unsigned long relayHeard = 0;
+  unsigned queueSize = 0; // a power of 2
+  volatile unsigned queueIn = 0;  // counts: only the writer changes this one,
+  volatile unsigned queueOut = 0; // and only loop() this one
+  volatile bool relayed = false;
+  volatile unsigned long relayHeard = 0;
   bool escaped = false;
   bool tooLong = false;
   int len = 0;
   uint8_t id[4]; // ours, to know our own packets by
   uint8_t frame[LLAP_MAX];
+  void close();
   void switchBackToCommandMode();
   void sendFrame();
   void put(uint8_t c);
+#ifdef ZIMODEM_ESP32
+  void received(AsyncUDPPacket &p, bool isRelay);
+#else
   void receive(WiFiUDP &from, bool isRelay);
-  void queueByte(uint8_t c);
+#endif
+  void packet(const uint8_t *in, int n, bool isRelay);
   uint8_t unqueueByte();
 
 public:
