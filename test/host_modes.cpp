@@ -91,6 +91,7 @@ struct IPAddress
   uint8_t b[4];
   IPAddress(uint8_t x, uint8_t y, uint8_t z, uint8_t w) : b{x, y, z, w} {}
   IPAddress(uint32_t a) { memcpy(b, &a, 4); }
+  IPAddress(const ip_addr_t &a) { memcpy(b, a.b, 4); }
   uint8_t operator[](int i) const { return b[i]; }
   operator uint32_t() const { uint32_t a; memcpy(&a, b, 4); return a; }
 };
@@ -163,6 +164,23 @@ static std::deque<bytes> direct_out; // to a router's port, after the address it
 static IPAddress relay_from(10, 0, 0, 1);
 static int udp_socket = -1, direct_socket = -1; // the latter is bound to an address of our own
 static bool udp_joined;
+#ifndef ZIMODEM_ESP32
+struct udp_pcb;
+typedef uint16_t u16_t;
+typedef void (*udp_recv_fn)(void *arg, udp_pcb *pcb, pbuf *p, const ip_addr_t *addr, u16_t port);
+struct udp_pcb { udp_pcb *next; uint16_t local_port; udp_recv_fn recv; void *arg; };
+static udp_pcb *udp_pcbs;
+static void udp_recv(udp_pcb *u, udp_recv_fn fn, void *arg) { u->recv = fn; u->arg = arg; }
+static void udp_open_pcb(uint16_t port) { udp_pcbs = new udp_pcb{udp_pcbs, port, NULL, NULL}; }
+static void udp_close_pcb(uint16_t port)
+{
+  for(udp_pcb **p = &udp_pcbs; *p != NULL; p = &(*p)->next)
+    if((*p)->local_port == port) { udp_pcb *u = *p; *p = u->next; delete u; return; }
+}
+#else
+static void udp_open_pcb(uint16_t) {}
+static void udp_close_pcb(uint16_t) {}
+#endif
 struct WiFiUDP
 {
   bytes out, in;
@@ -170,10 +188,11 @@ struct WiFiUDP
   IPAddress to = IPAddress(0u), from = IPAddress(0u); // to: 0 is the group
   IPAddress remoteIP() { return from; }
   int beginPacket(IPAddress ip, uint16_t port) { out.clear(); to = ip; return port == 1956; }
-  uint8_t begin(uint16_t port) { relay = port == 1955; return relay; }
+  uint8_t begin(uint16_t port) { relay = port == 1955; if(relay) udp_open_pcb(port); return relay; }
   uint8_t beginMulticast(IPAddress g, uint16_t port)
   {
     udp_joined = g[0] == 239 && g[1] == 192 && g[2] == 76 && g[3] == 84 && port == 1954;
+    if(udp_joined) udp_open_pcb(port);
     return udp_joined;
   }
   uint8_t beginMulticast(IPAddress, IPAddress g, uint16_t port) { return beginMulticast(g, port); }
@@ -237,7 +256,7 @@ struct WiFiUDP
   int available() { return in.size(); }
   int read() { int c = in[0]; in.erase(in.begin()); return c; }
   int read(uint8_t *d, size_t n) { memcpy(d, in.data(), n); in.erase(in.begin(), in.begin() + n); return n; }
-  void stop() { if(!relay) udp_joined = false; in.clear(); }
+  void stop() { if(!relay) udp_joined = false; udp_close_pcb(relay ? 1955 : 1954); in.clear(); }
 };
 
 #ifdef ZIMODEM_ESP32
@@ -562,6 +581,30 @@ static void deliver()
 #ifdef ZIMODEM_ESP32
   localTalkMode.relay.deliver();
   localTalkMode.udp.deliver();
+#else
+  // lwIP's callbacks, the packets in two pbufs
+  for(uint16_t port : {1955, 1954})
+    for(udp_pcb *u = udp_pcbs; u != NULL; u = u->next)
+    {
+      if(u->local_port != port) continue;
+      CHECK(u->recv != NULL);
+      WiFiUDP s;
+      for(s.relay = port == 1955; s.parsePacket() > 0; s.in.clear())
+      {
+        size_t n = s.in.size(), half = n / 2;
+        pbuf *p = pbuf_alloc(PBUF_RAW, half, PBUF_RAM), *q = pbuf_alloc(PBUF_RAW, n - half, PBUF_RAM);
+        memcpy(p->payload, s.in.data(), half);
+        memcpy(q->payload, s.in.data() + half, n - half);
+        p->next = q;
+        p->tot_len = n;
+        ip_addr_t a;
+        memcpy(a.b, s.from.b, 4);
+        in_callback = true;
+        u->recv(u->arg, u, p, &a, 1954);
+        in_callback = false;
+      }
+    }
+  CHECK(pbufs == 0);
 #endif
 }
 static void localtalk_loop() { deliver(); localTalkMode.loop(); }
@@ -609,11 +652,7 @@ static void test_localtalk()
     bytes p(4 + 600, i);
     udp_in.push_back(p);
   }
-#ifdef ZIMODEM_ESP32
   deliver(); // without a loop() between
-#else
-  localTalkMode.loop();
-#endif
   CHECK(udp_in.empty() && sent.empty());
   room = SER_WRITE_BUFSIZE - 1;
   localtalk_loop();

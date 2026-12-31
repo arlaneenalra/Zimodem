@@ -18,6 +18,8 @@
 # include <AsyncUDP.h>
 #else
 # include <WiFiUdp.h>
+# include <lwip/udp.h>
+# include <lwip/pbuf.h>
 #endif
 
 #define LTOUDP_PORT 1954
@@ -35,7 +37,9 @@
  * What comes from the network goes at once into a queue of our own.  AppleTalk
  * answers in bursts of eight, which WiFi delivers together, and the ESP32's
  * sockets (WiFiUDP) keep six packets: the stack's task goes before ours, so the
- * rest was lost however soon loop() looked.  AsyncUDP has no such limit.
+ * rest was lost however soon loop() looked.  AsyncUDP has no such limit.  The
+ * ESP8266's WiFiUDP keeps five until loop() looks (rxBufMaxDepth), so there lwIP
+ * calls us instead of it; it only opens the ports, and sends.
  * Multicasts are slow and unacknowledged over WiFi, and wait for a beacon while
  * any station of the network sleeps.  A relay on the wired side may send all of
  * the group's packets to LT_RELAY_PORT here instead: while it is heard, the
@@ -77,7 +81,8 @@ private:
 #ifdef ZIMODEM_ESP32
   void received(AsyncUDPPacket &p, bool isRelay);
 #else
-  void receive(WiFiUDP &from, bool isRelay);
+  bool hear(uint16_t port); // false: not open
+  static void received(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *from, u16_t port);
 #endif
   void packet(const uint8_t *in, int n, bool isRelay, uint32_t from);
   void sendTo(uint32_t to, uint16_t port, const uint8_t *data, int n);

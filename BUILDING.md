@@ -204,7 +204,8 @@ four bytes of sender ID (from the MAC address) before each. Frames of its own ID
 that come back are dropped. LLAP's RTS and CTS are the computer's to handle: they
 have no place on a network.
 Packets go into a queue of the mode's own as they come (8 KB, on the ESP32 16),
-there from the stack's own callback (AsyncUDP): its sockets keep six packets, and
+there from the stack's own callback (AsyncUDP; lwIP's on the ESP8266): the cores'
+sockets keep six packets (five), and
 AppleTalk answers in bursts of eight. A relay on the
 wired side can send them to UDP port 1955 of the modem alone, as over WiFi
 multicasts are slow, unacknowledged and wait for a beacon while any station

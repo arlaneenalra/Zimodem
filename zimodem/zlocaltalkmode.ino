@@ -48,7 +48,7 @@ bool ZLocalTalkMode::switchTo()
   relay.onPacket([this](AsyncUDPPacket &p) { received(p, true); });
   bool joined = (lock != NULL) && udp.listenMulticast(group, LTOUDP_PORT);
 #else
-  bool joined = udp.beginMulticast(WiFi.localIP(), group, LTOUDP_PORT);
+  bool joined = udp.beginMulticast(WiFi.localIP(), group, LTOUDP_PORT) && hear(LTOUDP_PORT);
 #endif
   if(!joined)
   {
@@ -58,7 +58,8 @@ bool ZLocalTalkMode::switchTo()
 #ifdef ZIMODEM_ESP32
   relay.listen(LT_RELAY_PORT); // without it: the multicasts only
 #else
-  relay.begin(LT_RELAY_PORT);
+  if(relay.begin(LT_RELAY_PORT))
+    hear(LT_RELAY_PORT);
 #endif
 
   sserial.setFlowControlType(FCT_DISABLED);
@@ -195,8 +196,8 @@ uint8_t ZLocalTalkMode::unqueueByte()
   return c;
 }
 
-// A packet into the queue, whole or not at all. On the ESP32 in AsyncUDP's
-// task: nothing of the serial port's here.
+// A packet into the queue, whole or not at all. In AsyncUDP's task or lwIP's
+// callback: nothing of the serial port's here.
 void ZLocalTalkMode::packet(const uint8_t *in, int n, bool isRelay, uint32_t from)
 {
   if(isRelay && (n >= 4) && (n <= 4 + LLAP_MAX))
@@ -232,19 +233,28 @@ void ZLocalTalkMode::received(AsyncUDPPacket &p, bool isRelay)
   xSemaphoreGive(lock);
 }
 #else
-// All that has come, while the queue has room for the longest; the rest waits
-// in the stack.
-void ZLocalTalkMode::receive(WiFiUDP &from, bool isRelay)
+// The port's packets from lwIP itself, in place of WiFiUDP.
+bool ZLocalTalkMode::hear(uint16_t port)
+{
+  for(struct udp_pcb *pcb = udp_pcbs; pcb != NULL; pcb = pcb->next)
+    if(pcb->local_port == port)
+    {
+      udp_recv(pcb, received, this);
+      return true;
+    }
+  return false;
+}
+
+// In the stack's callback, between two rounds of loop() or in a yield(): no
+// serial port and no yield() here.
+void ZLocalTalkMode::received(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *from, u16_t port)
 {
   static uint8_t in[4 + LLAP_MAX]; // not on the ESP8266's 4 KB stack
-  for(int packets = 0; (packets < 16) && (queueSize - (queueIn - queueOut) >= LLAP_MAX + 2); packets++)
-  {
-    int n = from.parsePacket();
-    if(n <= 0)
-      return;
-    if((n <= (int)sizeof(in)) && (from.read(in, n) == n))
-      packet(in, n, isRelay, (uint32_t)from.remoteIP());
-  }
+  ZLocalTalkMode *mode = (ZLocalTalkMode *)arg;
+  int n = p->tot_len;
+  if((mode->queue != NULL) && (n <= (int)sizeof(in)) && (pbuf_copy_partial(p, in, n, 0) == n))
+    mode->packet(in, n, pcb->local_port == LT_RELAY_PORT, (uint32_t)IPAddress(*from));
+  pbuf_free(p);
 }
 #endif
 
@@ -256,9 +266,6 @@ void ZLocalTalkMode::loop()
     switchBackToCommandMode();
     return;
   }
-#ifndef ZIMODEM_ESP32
-  receive(relay, true);
-#endif
   unsigned long heard = relayHeard; // before millis(): the task may set it between
   if(relayed && (millis() - heard > LT_RELAY_MS))
   {
@@ -267,9 +274,6 @@ void ZLocalTalkMode::loop()
   }
   if(millis() - helloSent >= LT_HELLO_MS)
     hello();
-#ifndef ZIMODEM_ESP32
-  receive(udp, false);
-#endif
   // Whole frames, when they fit however many of their bytes take two: reading
   // the serial port goes on between.
   while((queueIn != queueOut) && (serialOutBufferBytesRemaining() > 2 * LLAP_MAX + 2))

@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 out="${BUILD_DIR:-build}/host"
 mkdir -p "$out/lwip"
-for h in netif pbuf ip raw; do : > "$out/lwip/$h.h"; done
+for h in netif pbuf ip raw udp; do : > "$out/lwip/$h.h"; done
 : > "$out/WiFiUdp.h"
 : > "$out/AsyncUDP.h"
 for m in ESP8266 ESP32; do
