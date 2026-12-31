@@ -2,11 +2,14 @@
 // against a small fake of the Arduino core and lwIP: scripts/test-host.sh.
 //
 //   host_modes          the checks
-//   host_modes PORT     a modem on a TCP port, for an emulated computer:
+//   host_modes PORT [ADDRESS]
+//                       a modem on a TCP port, for an emulated computer:
 //                       AT commands get OK, ATDT5517546 is PPP, ATDT5517545
 //                       SLIP; every ping sent through it is answered.
 //                       AT+LOCALTALK's packets are real ones, but only on
-//                       this machine (the loopback interface)
+//                       this machine (the loopback interface); with ADDRESS
+//                       (127.0.0.2, ...) it has that one, and finds a router
+//                       that needs no group (dvi-feather-terminal's tools/router)
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -87,7 +90,9 @@ struct IPAddress
 {
   uint8_t b[4];
   IPAddress(uint8_t x, uint8_t y, uint8_t z, uint8_t w) : b{x, y, z, w} {}
+  IPAddress(uint32_t a) { memcpy(b, &a, 4); }
   uint8_t operator[](int i) const { return b[i]; }
+  operator uint32_t() const { uint32_t a; memcpy(&a, b, 4); return a; }
 };
 #define WL_CONNECTED 3
 static uint8_t own_mac[6] = {2, 0, 0xc0, 0xff, 0xee, 1};
@@ -151,14 +156,20 @@ template<typename... T> static void debugPrintf(const char *, T...) {}
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 static std::deque<bytes> udp_in, udp_out, relay_in;
-static int udp_socket = -1;
+static std::deque<bytes> direct_out; // to a router's port, after the address it went to
+static IPAddress relay_from(10, 0, 0, 1);
+static int udp_socket = -1, direct_socket = -1; // the latter is bound to an address of our own
 static bool udp_joined;
 struct WiFiUDP
 {
   bytes out, in;
   bool relay = false;
+  IPAddress to = IPAddress(0u), from = IPAddress(0u); // to: 0 is the group
+  IPAddress remoteIP() { return from; }
+  int beginPacket(IPAddress ip, uint16_t port) { out.clear(); to = ip; return port == 1956; }
   uint8_t begin(uint16_t port) { relay = port == 1955; return relay; }
   uint8_t beginMulticast(IPAddress g, uint16_t port)
   {
@@ -166,11 +177,21 @@ struct WiFiUDP
     return udp_joined;
   }
   uint8_t beginMulticast(IPAddress, IPAddress g, uint16_t port) { return beginMulticast(g, port); }
-  int beginMulticastPacket() { out.clear(); return 1; }
+  int beginMulticastPacket() { out.clear(); to = IPAddress(0u); return 1; }
   int beginPacketMulticast(IPAddress, uint16_t, IPAddress) { return beginMulticastPacket(); }
   size_t write(const uint8_t *d, size_t n) { out.insert(out.end(), d, d + n); return n; }
   int endPacket()
   {
+    if((uint32_t)to != 0)
+    {
+      if(direct_socket < 0) { out.insert(out.begin(), to.b, to.b + 4); direct_out.push_back(out); return 1; }
+      sockaddr_in a = {};
+      a.sin_family = AF_INET;
+      a.sin_port = htons(1956);
+      // a broadcast: only on this machine
+      a.sin_addr.s_addr = (uint32_t)to == 0xffffffffu ? htonl(INADDR_LOOPBACK) : (uint32_t)to;
+      return sendto(direct_socket, out.data(), out.size(), 0, (sockaddr *)&a, sizeof a) >= 0;
+    }
     if(udp_socket < 0) { udp_out.push_back(out); return 1; }
     sockaddr_in a = {};
     a.sin_family = AF_INET;
@@ -185,6 +206,18 @@ struct WiFiUDP
 #endif
     if(relay)
     {
+      from = relay_from;
+      if(direct_socket >= 0)
+      {
+        uint8_t b[1460];
+        sockaddr_in a;
+        socklen_t size = sizeof a;
+        ssize_t n = recvfrom(direct_socket, b, sizeof b, MSG_DONTWAIT, (sockaddr *)&a, &size);
+        if(n <= 0) return 0;
+        from = IPAddress((uint32_t)a.sin_addr.s_addr);
+        in.assign(b, b + n);
+        return n;
+      }
       if(relay_in.empty()) return 0;
       in = relay_in.front();
       relay_in.pop_front();
@@ -216,7 +249,7 @@ static int locked;
 static SemaphoreHandle_t xSemaphoreCreateMutex() { return &locked; }
 static void xSemaphoreTake(SemaphoreHandle_t, int) { if(locked++) { puts("locked twice"); abort(); } }
 static void xSemaphoreGive(SemaphoreHandle_t) { --locked; }
-struct AsyncUDPPacket { bytes b; uint8_t *data() { return b.data(); } size_t length() { return b.size(); } };
+struct AsyncUDPPacket { bytes b; IPAddress from; IPAddress remoteIP() { return from; } uint8_t *data() { return b.data(); } size_t length() { return b.size(); } };
 struct AsyncUDP
 {
   std::function<void(AsyncUDPPacket &)> handler;
@@ -225,8 +258,10 @@ struct AsyncUDP
   bool listenMulticast(IPAddress g, uint16_t port) { return s.beginMulticast(g, port); }
   bool listen(uint16_t port) { return s.begin(port); }
   void close() { s.stop(); }
-  size_t writeTo(const uint8_t *d, size_t n, IPAddress, uint16_t)
+  size_t writeTo(const uint8_t *d, size_t n, IPAddress ip, uint16_t port)
   {
+    if(port == 1954) s.beginMulticastPacket();
+    else s.beginPacket(ip, port);
     s.out.assign(d, d + n);
     return s.endPacket() ? n : 0;
   }
@@ -234,7 +269,7 @@ struct AsyncUDP
   {
     for(s.in.clear(); s.parsePacket() > 0; s.in.clear())
     {
-      AsyncUDPPacket p = {s.in};
+      AsyncUDPPacket p = {s.in, s.from};
       in_callback = true; // no serial port, no yield()
       handler(p);
       in_callback = false;
@@ -546,6 +581,7 @@ static void test_localtalk()
   host(big);
   host({0xc0});
   CHECK(udp_out.size() == 2);
+  CHECK(!direct_out.empty());
   CHECK((udp_out[0] == bytes{0xc0, 0xff, 0xee, 1, 5, 5, 0x81}));
   CHECK((udp_out[1] == bytes{0xc0, 0xff, 0xee, 1, 9, 5, 1, 0xc0, 0xdb}));
   // To the host: not our own, no odd sizes, and what follows them does come.
@@ -613,6 +649,41 @@ static void test_localtalk()
   localtalk_loop();
   CHECK((sent == bytes{0xc0, 6, 5, 0x82, 0xc0}));
   sent.clear();
+  // A router that needs no group: asked for by broadcast, then only it and we,
+  // whatever a relay beside it says, until it falls silent.
+  const bytes me = {0xc0, 0xff, 0xee, 1}, frame = {0xc0, 0xff, 0xee, 1, 9, 5, 1};
+  auto to = [](std::initializer_list<uint8_t> ip, const bytes &b) { bytes p(ip); p.insert(p.end(), b.begin(), b.end()); return p; };
+  now_ms += 6000;
+  localtalk_loop();
+  direct_out.clear();
+  udp_out.clear();
+  now_ms += 2000;
+  localtalk_loop();
+  localtalk_loop();
+  CHECK(direct_out.size() == 1 && direct_out[0] == to({255, 255, 255, 255}, me));
+  host({0xc0, 9, 5, 1, 0xc0});
+  CHECK(udp_out.size() == 1 && udp_out[0] == frame);
+  relay_in.push_back({0, 0, 0, 1});
+  localtalk_loop();
+  host({0xc0, 9, 5, 1, 0xc0});
+  CHECK(udp_out.size() == 1 && direct_out.size() == 2 && direct_out[1] == to({10, 0, 0, 1}, frame));
+  now_ms += 2000;
+  localtalk_loop();
+  CHECK(direct_out.size() == 3 && direct_out[2] == to({10, 0, 0, 1}, me));
+  relay_in.push_back({0, 0, 0, 9, 5, 5, 0x82});
+  udp_in.push_back({0, 0, 0, 9, 6, 5, 0x82});
+  localtalk_loop();
+  CHECK((sent == bytes{0xc0, 5, 5, 0x82, 0xc0}));
+  sent.clear();
+  relay_from = IPAddress(10, 0, 0, 2);
+  relay_in.push_back({0, 0, 0, 9, 5, 5, 0x82});
+  now_ms += 5500;
+  localtalk_loop(); // silent for 5.5 s, whatever the relay sent
+  CHECK(sent.empty());
+  direct_out.clear();
+  host({0xc0, 9, 5, 1, 0xc0});
+  CHECK(udp_out.size() == 2 && direct_out.empty());
+  relay_from = IPAddress(10, 0, 0, 1);
   // Its way out, and DTR's.
   host({0xc0, 0, 0xc0});
 #ifdef ZIMODEM_ESP32
@@ -667,6 +738,9 @@ static int serve(int port)
   {
     pollfd pf = {c, POLLIN, 0};
     poll(&pf, 1, 1);
+    timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    now_ms = now.tv_sec * 1000 + now.tv_nsec / 1000000;
     uint8_t b[512];
     if(pf.revents)
     {
@@ -713,6 +787,15 @@ int main(int argc, char **argv)
   pinSupport[pinDTR] = true;
   wifi = {NULL, {'s', 't'}, stack_input, driver_output};
   netif_list = netif_default = &wifi;
+  if(argc > 2)
+  {
+    sockaddr_in a = {};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(1955);
+    a.sin_addr.s_addr = inet_addr(argv[2]);
+    direct_socket = socket(AF_INET, SOCK_DGRAM, 0);
+    if(bind(direct_socket, (sockaddr *)&a, sizeof a)) { perror(argv[2]); return 1; }
+  }
   if(argc > 1) return serve(atoi(argv[1]));
   test_negotiation();
   test_packets();

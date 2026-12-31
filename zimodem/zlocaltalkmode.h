@@ -24,6 +24,8 @@
 #define LLAP_MAX 603 // a frame, without its check bytes
 #define LT_RELAY_PORT 1955 // a relay's, to this modem alone (dvi-feather-terminal's tools/ltoudp.py)
 #define LT_RELAY_MS 5000   // it says something every 2 s, frames or not
+#define LT_ROUTER_PORT 1956 // a router's that takes frames without the group (dvi-feather-terminal's tools/router)
+#define LT_HELLO_MS 2000    // to it, or in search of one
 
 /**
  * LocalTalk for the host computer on the serial port, carried as LToUDP: each
@@ -38,6 +40,10 @@
  * any station of the network sleeps.  A relay on the wired side may send all of
  * the group's packets to LT_RELAY_PORT here instead: while it is heard, the
  * multicasts are dropped.
+ * Better still a router that needs no multicasts either way.  Every 2 s our four
+ * bytes alone go to its LT_ROUTER_PORT, by broadcast until one answers with
+ * 0 0 0 1 to LT_RELAY_PORT here; frames then go between the two addresses only.
+ * When it has been silent for 5 s, the group is used again.
  * A frame of the one byte 0 from the host ends the mode, as dropping DTR does.
  */
 class ZLocalTalkMode: public ZMode
@@ -56,6 +62,8 @@ private:
   volatile unsigned queueIn = 0;  // counts: only the writer changes this one,
   volatile unsigned queueOut = 0; // and only loop() this one
   volatile bool relayed = false;
+  volatile uint32_t router = 0; // its address, once it has answered; 0: the group is used
+  unsigned long helloSent = 0;
   volatile unsigned long relayHeard = 0;
   bool escaped = false;
   bool tooLong = false;
@@ -71,7 +79,9 @@ private:
 #else
   void receive(WiFiUDP &from, bool isRelay);
 #endif
-  void packet(const uint8_t *in, int n, bool isRelay);
+  void packet(const uint8_t *in, int n, bool isRelay, uint32_t from);
+  void sendTo(uint32_t to, uint16_t port, const uint8_t *data, int n);
+  void hello();
   uint8_t unqueueByte();
 
 public:

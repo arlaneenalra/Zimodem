@@ -39,6 +39,7 @@ bool ZLocalTalkMode::switchTo()
     return false;
   queueIn = queueOut = 0;
   relayed = false;
+  router = 0;
 #ifdef ZIMODEM_ESP32
   WiFi.setSleep(false); // asleep it gets multicasts late, or not at all
   if(lock == NULL)
@@ -69,6 +70,7 @@ bool ZLocalTalkMode::switchTo()
   escaped = tooLong = false;
   hostNet.hungUp(); // from DTR as it is now
   currMode = &localTalkMode;
+  hello();
   debugPrintf("LocalTalk mode active\r\n");
   return true;
 }
@@ -99,18 +101,43 @@ void ZLocalTalkMode::switchBackToCommandMode()
   currMode = &commandMode;
 }
 
-void ZLocalTalkMode::sendFrame()
+// To one address, or all of the network's.
+void ZLocalTalkMode::sendTo(uint32_t to, uint16_t port, const uint8_t *data, int n)
 {
 #ifdef ZIMODEM_ESP32
-  static uint8_t out[4 + LLAP_MAX];
+  udp.writeTo(data, n, IPAddress(to), port);
+#else
+  if(!udp.beginPacket(IPAddress(to), port))
+    return;
+  udp.write(data, n);
+  udp.endPacket();
+#endif
+}
+
+void ZLocalTalkMode::hello()
+{
+  helloSent = millis();
+  uint32_t to = router;
+  sendTo(to ? to : 0xffffffffu, LT_ROUTER_PORT, id, 4);
+}
+
+void ZLocalTalkMode::sendFrame()
+{
+  static uint8_t out[4 + LLAP_MAX]; // not on the ESP8266's 4 KB stack
   memcpy(out, id, 4);
   memcpy(out + 4, frame, len);
+  uint32_t to = router;
+  if(to)
+  {
+    sendTo(to, LT_ROUTER_PORT, out, 4 + len);
+    return;
+  }
+#ifdef ZIMODEM_ESP32
   udp.writeTo(out, 4 + len, IPAddress(239, 192, 76, 84), LTOUDP_PORT);
 #else
   if(!udp.beginPacketMulticast(IPAddress(239, 192, 76, 84), LTOUDP_PORT, WiFi.localIP()))
     return;
-  udp.write(id, 4);
-  udp.write(frame, len);
+  udp.write(out, 4 + len);
   udp.endPacket();
 #endif
 }
@@ -170,10 +197,15 @@ uint8_t ZLocalTalkMode::unqueueByte()
 
 // A packet into the queue, whole or not at all. On the ESP32 in AsyncUDP's
 // task: nothing of the serial port's here.
-void ZLocalTalkMode::packet(const uint8_t *in, int n, bool isRelay)
+void ZLocalTalkMode::packet(const uint8_t *in, int n, bool isRelay, uint32_t from)
 {
   if(isRelay && (n >= 4) && (n <= 4 + LLAP_MAX))
   {
+    static const uint8_t direct[4] = {0, 0, 0, 1};
+    if((router == 0) && (n == 4) && (memcmp(in, direct, 4) == 0))
+      router = from;
+    if((router != 0) && (from != router))
+      return; // a relay beside it would bring everything twice
     relayHeard = millis();
     relayed = true;
   }
@@ -196,7 +228,7 @@ void ZLocalTalkMode::received(AsyncUDPPacket &p, bool isRelay)
 {
   xSemaphoreTake(lock, portMAX_DELAY);
   if(queue != NULL)
-    packet(p.data(), p.length(), isRelay);
+    packet(p.data(), p.length(), isRelay, (uint32_t)p.remoteIP());
   xSemaphoreGive(lock);
 }
 #else
@@ -211,7 +243,7 @@ void ZLocalTalkMode::receive(WiFiUDP &from, bool isRelay)
     if(n <= 0)
       return;
     if((n <= (int)sizeof(in)) && (from.read(in, n) == n))
-      packet(in, n, isRelay);
+      packet(in, n, isRelay, (uint32_t)from.remoteIP());
   }
 }
 #endif
@@ -229,7 +261,12 @@ void ZLocalTalkMode::loop()
 #endif
   unsigned long heard = relayHeard; // before millis(): the task may set it between
   if(relayed && (millis() - heard > LT_RELAY_MS))
+  {
+    router = 0;
     relayed = false;
+  }
+  if(millis() - helloSent >= LT_HELLO_MS)
+    hello();
 #ifndef ZIMODEM_ESP32
   receive(udp, false);
 #endif

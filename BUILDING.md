@@ -203,13 +203,20 @@ passes LLAP frames between SLIP frames on the serial port and LToUDP packets,
 four bytes of sender ID (from the MAC address) before each. Frames of its own ID
 that come back are dropped. LLAP's RTS and CTS are the computer's to handle: they
 have no place on a network.
-Packets go into a queue of the mode's own as they come (8 KB, on the ESP32 16):
-the stacks keep few, and AppleTalk answers in bursts of eight. A relay on the
+Packets go into a queue of the mode's own as they come (8 KB, on the ESP32 16),
+there from the stack's own callback (AsyncUDP): its sockets keep six packets, and
+AppleTalk answers in bursts of eight. A relay on the
 wired side can send them to UDP port 1955 of the modem alone, as over WiFi
 multicasts are slow, unacknowledged and wait for a beacon while any station
 sleeps; while it is heard (a packet at least every 5 s, of the ID alone if
 there is no frame) the multicasts are dropped. dvi-feather-terminal's
 `tools/ltoudp.py relay` is one.
+A router can do without the group in both directions. Every 2 s the modem sends
+its ID alone to UDP port 1956, by broadcast until a router answers with 0 0 0 1 to
+port 1955 of the modem; then frames go between the two addresses only, and others'
+packets to port 1955 are dropped. After 5 s of silence the group is used again.
+dvi-feather-terminal's `tools/router` is one. `build/host/host_modes-ESP32 PORT
+127.0.0.2` (`scripts/test-host.sh` makes it) is a modem to try it with.
 
 ## Fast lines
 
