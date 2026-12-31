@@ -4,7 +4,7 @@ Please read the NOTICE file for credits information
 
 This Fork:
 ----------
-This is a fork of Bo Zimmerman's Zimodem (https://github.com/bozimmerman/Zimodem).  Its branch frankless-build is the modem firmware of dvi-feather-terminal (https://github.com/The-Next-Bug/dvi-feather-terminal), for the ESP-12F (ESP8266) and the XH-C3F (ESP32-C3).  What it adds that is described here:
+This is a fork of Bo Zimmerman's Zimodem (https://github.com/bozimmerman/Zimodem).  Its main branch, dvi-feather-terminal-main, is the modem firmware of dvi-feather-terminal (https://github.com/The-Next-Bug/dvi-feather-terminal), for the ESP-12F (ESP8266) and the XH-C3F (ESP32-C3).  What it adds that is described here:
   - a command-line build with pinned tools, for both modules, and the changes that board needs (BUILDING.md)
   - AT+PPP and AT+SLIP working on the ESP8266, and PPP giving the computer its address
   - AT+LOCALTALK: AppleTalk for old Macintoshes, over WiFi
